@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   Car,
   Cloud,
@@ -19,6 +20,7 @@ import {
   VolumeX,
   Warehouse,
 } from 'lucide-react';
+import { RIAU_ROUTE_LIST } from '../game/osrm';
 import {
   ACHIEVEMENT_LIST,
   formatRp,
@@ -38,6 +40,7 @@ interface PauseModalProps {
   onResume: () => void;
   onOpenGarage: () => void;
   onSwitchMission: (mode: MissionMode) => void;
+  onSwitchRoute: (routeId: string) => void;
   onSteerMode: (mode: SteerControlMode) => void;
   onTimePreset: (p: TimePreset) => void;
   onWeather: (w: WeatherType) => void;
@@ -77,6 +80,7 @@ export function PauseModal({
   onResume,
   onOpenGarage,
   onSwitchMission,
+  onSwitchRoute,
   onSteerMode,
   onTimePreset,
   onWeather,
@@ -86,6 +90,10 @@ export function PauseModal({
   onResetRoad,
   onResetProgress,
 }: PauseModalProps) {
+  const [routeTab, setRouteTab] = useState<MissionMode>(hud.missionMode);
+  const kotaCount = RIAU_ROUTE_LIST.filter((r) => r.mode === 'kota').length;
+  const akapCount = RIAU_ROUTE_LIST.filter((r) => r.mode === 'akap').length;
+  const filteredRoutes = RIAU_ROUTE_LIST.filter((r) => r.mode === routeTab);
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4">
       <div className="hud-scroll flex max-h-[90vh] w-full max-w-3xl flex-col gap-5 overflow-y-auto rounded-xl border border-white/15 bg-[#0d141e] p-6 shadow-2xl">
@@ -146,31 +154,55 @@ export function PauseModal({
 
         {/* Mission Route & Steering Control Mode */}
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <div>
-            <div className="mb-2 text-xs font-medium text-slate-300">Ganti Rute Misi (OSRM Riau)</div>
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                onClick={() => onSwitchMission('kota')}
-                className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                  hud.missionMode === 'kota'
-                    ? 'border-amber-400 bg-amber-500/20 text-amber-300'
-                    : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/10'
-                }`}
-              >
-                <MapPin size={13} />
-                <span>Bus Kota Pekanbaru</span>
-              </button>
-              <button
-                onClick={() => onSwitchMission('akap')}
-                className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                  hud.missionMode === 'akap'
-                    ? 'border-amber-400 bg-amber-500/20 text-amber-300'
-                    : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/10'
-                }`}
-              >
-                <Route size={13} />
-                <span>AKAP Lintas Riau</span>
-              </button>
+          <div className="md:col-span-2">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-medium text-slate-300">Pilih Rute Riau — Kecamatan & Kabupaten ({RIAU_ROUTE_LIST.length} Rute)</div>
+              <div className="flex gap-1.5">
+                <button
+                  onClick={() => setRouteTab('kota')}
+                  className={`flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium ${
+                    routeTab === 'kota'
+                      ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                      : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  <MapPin size={12} />
+                  <span>Kota ({kotaCount})</span>
+                </button>
+                <button
+                  onClick={() => setRouteTab('akap')}
+                  className={`flex cursor-pointer items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium ${
+                    routeTab === 'akap'
+                      ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                      : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  <Route size={12} />
+                  <span>AKAP Lintas ({akapCount})</span>
+                </button>
+              </div>
+            </div>
+            <div className="hud-scroll grid max-h-40 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+              {filteredRoutes.map((r) => {
+                const active = hud.routeId === r.id;
+                return (
+                  <button
+                    key={r.id}
+                    onClick={() => onSwitchRoute(r.id)}
+                    className={`flex cursor-pointer flex-col items-start rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                      active
+                        ? 'border-amber-400 bg-amber-500/20 text-white'
+                        : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/10'
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-1">
+                      <span className="truncate text-xs font-semibold">{r.title}</span>
+                      <span className="shrink-0 font-mono-num text-[10px] text-amber-300">{r.realKm.toFixed(0)} km</span>
+                    </div>
+                    <span className="w-full truncate text-[10px] text-slate-400">{r.region}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -347,16 +379,20 @@ export function PauseModal({
           </div>
         </div>
 
-        {/* Controls Reference (Keyboard + PS5 DualSense) */}
-        <div className="grid grid-cols-1 gap-3 border-t border-white/10 pt-4 text-[11px] text-slate-400 md:grid-cols-2">
+        {/* Controls Reference (Touch / Keyboard / PS5 DualSense) */}
+        <div className="grid grid-cols-1 gap-3 border-t border-white/10 pt-4 text-[11px] text-slate-400 md:grid-cols-3">
           <div>
-            <div className="mb-1 font-semibold text-slate-200">Kontrol Keyboard</div>
-            <p>K: Starter Mesin · P: Peta GPS · T: Lalu Lintas · WASD / Panah: Setir, Gas, Rem · Spasi: Pintu · R: Retarder · H: Klakson / Telolet · Z/X/B: Sein & Hazard · V: Wiper · L: Lampu · C: Kamera · M: Matik/Manual · Q/E: Gigi · G: Garasi · F: Reset Jalur</p>
+            <div className="mb-1 font-semibold text-amber-300">HP & Tablet Android (Layar Sentuh)</div>
+            <p>Multi-touch aktif: jempol kiri putar Setir / Panah, jempol kanan injak pedal Gas & Rem. Pilih R · N · D atau 1–6 langsung di Persneling, ketuk Rem Angin (P), dan gunakan tombol layar sentuh di bilah atas bila ingin menampilkan/menyembunyikan pedal.</p>
+          </div>
+          <div>
+            <div className="mb-1 font-semibold text-slate-200">Kontrol Keyboard PC</div>
+            <p>K: Starter · P: Peta GPS · T: Lalu Lintas · WASD / Panah: Setir, Gas, Rem · Spasi: Pintu · U: Rem Angin · R: Retarder · H: Klakson / Telolet · Z/X/B: Sein & Hazard · V: Wiper · L: Lampu · C: Kamera · M: Matik/Manual · N: Netral · Q/E: Gigi · G: Garasi · F: Reset Jalur</p>
           </div>
           <div>
             <div className="mb-1 flex items-center gap-1.5 font-semibold text-slate-200">
               <Gamepad2 size={13} className="text-amber-400" />
-              <span>Kontrol Stik PS5 DualSense</span>
+              <span>Kontrol Stik / Gamepad</span>
             </div>
             <p>L3: Starter · Stik Kiri: Setir · R2/L2: Gas & Rem · ✕: Pintu · ○: Retarder · □: Klakson · △: Kamera · L1/R1: Sein / Gigi · Atas: Wiper · Bawah: Hazard · Kiri/Kanan: Gigi</p>
           </div>

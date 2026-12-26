@@ -39,6 +39,7 @@ export function createDefaultSave(): SaveData {
       timePreset: 'morning',
       weather: 'clear',
       missionMode: 'kota',
+      routeId: 'pku-sudirman',
       steerMode: 'arrow',
       manualGearOverride: {},
       autoHeadlights: true,
@@ -96,6 +97,12 @@ export function loadSaveData(): SaveData {
       preferences: {
         ...fallback.preferences,
         ...(parsed.preferences ?? {}),
+        routeId:
+          typeof parsed.preferences?.routeId === 'string' && parsed.preferences.routeId.length > 0
+            ? parsed.preferences.routeId
+            : parsed.preferences?.missionMode === 'akap'
+            ? 'akap-kampar'
+            : 'pku-sudirman',
         trafficMode:
           parsed.preferences?.trafficMode === 'sepi' ||
           parsed.preferences?.trafficMode === 'normal' ||

@@ -49,6 +49,37 @@ export interface PoiNode {
   beaconMat: THREE.MeshBasicMaterial;
 }
 
+export interface SolidCollider {
+  x: number;
+  z: number;
+  yaw: number;
+  hw: number;
+  hd: number;
+  label: string;
+}
+
+export interface RoadBranch {
+  x1: number;
+  z1: number;
+  x2: number;
+  z2: number;
+  kind: 'jalan' | 'gang';
+}
+
+export interface LandmarkMeta {
+  x: number;
+  z: number;
+  name: string;
+  color: string;
+}
+
+interface StreamItem {
+  obj: THREE.Object3D;
+  x: number;
+  z: number;
+  maxDistSq: number;
+}
+
 export interface BuiltWorld {
   route: RouteData;
   rootGroup: THREE.Group;
@@ -64,12 +95,16 @@ export interface BuiltWorld {
   facadeMaterials: THREE.MeshStandardMaterial[];
   pois: PoiNode[];
   lights: TrafficLightNode[];
+  colliders: SolidCollider[];
+  roadBranches: RoadBranch[];
+  landmarks: LandmarkMeta[];
   skyMaterial: THREE.ShaderMaterial;
   sunDisc: THREE.Mesh;
   moonDisc: THREE.Mesh;
   sampleAt: (u: number) => RoadSample;
   findClosest: (x: number, z: number) => { sample: RoadSample; distSq: number; lateral: number };
   isOnBridge: (u: number) => boolean;
+  updateStreaming: (playerX: number, playerZ: number) => void;
   dispose: () => void;
 }
 
@@ -437,12 +472,37 @@ export function buildWorld(
   const pylonG = new THREE.Group();
   pylonG.position.copy(pylonS.point);
   pylonG.rotation.y = pylonS.yaw;
+  const colliders: SolidCollider[] = [];
+  const streamItems: StreamItem[] = [];
+  const roadBranches: RoadBranch[] = [];
+  const landmarks: LandmarkMeta[] = [];
+  const registerStream = (obj: THREE.Object3D, x: number, z: number, radius: number) => {
+    streamItems.push({ obj, x, z, maxDistSq: radius * radius });
+  };
+  const addColliderLocal = (
+    originX: number,
+    originZ: number,
+    yaw: number,
+    lx: number,
+    lz: number,
+    hw: number,
+    hd: number,
+    label: string,
+  ) => {
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    const wx = originX + lx * cosY + lz * sinY;
+    const wz = originZ - lx * sinY + lz * cosY;
+    colliders.push({ x: wx, z: wz, yaw, hw, hd, label });
+  };
+
   for (const sx of [-10.4, 10.4]) {
     const leg = new THREE.Mesh(new THREE.BoxGeometry(1.5, 36, 1.8), steelMat);
     leg.position.set(sx, 17, 0);
     leg.rotation.z = sx > 0 ? 0.14 : -0.14;
     leg.castShadow = true;
     pylonG.add(leg);
+    addColliderLocal(pylonS.point.x, pylonS.point.z, pylonS.yaw, sx, 0, 0.9, 1.0, 'Pilar Jembatan');
     for (const cz of [-28, -16, 16, 28]) {
       const len = Math.hypot(cz, 28);
       const cab = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, len, 6), cableMat);
@@ -563,8 +623,419 @@ export function buildWorld(
         g.add(roof);
       }
       rootGroup.add(g);
+      registerStream(g, bx, bz, 240);
+      colliders.push({ x: bx, z: bz, yaw: s.yaw, hw: w / 2 + 0.25, hd: d / 2 + 0.25, label: 'Bangunan' });
     }
   }
+
+  // --- 5B. BRANCHING ROAD NETWORK: JALAN KECIL & GANG SEMPIT ---
+  const smallAsphaltMat = new THREE.MeshStandardMaterial({
+    color: '#343a44',
+    roughness: 0.88,
+    metalness: 0.05,
+    polygonOffset: true,
+    polygonOffsetFactor: -1,
+    polygonOffsetUnits: -1,
+  });
+  const laneDashMat = new THREE.MeshBasicMaterial({ color: '#e2e8f0' });
+  const alleyConcreteMat = new THREE.MeshStandardMaterial({ color: '#5b616b', roughness: 0.92 });
+  const houseWalls = [
+    new THREE.MeshStandardMaterial({ color: '#f1e7d5', roughness: 0.84 }),
+    new THREE.MeshStandardMaterial({ color: '#d9e6df', roughness: 0.84 }),
+    new THREE.MeshStandardMaterial({ color: '#e8d8c5', roughness: 0.84 }),
+    new THREE.MeshStandardMaterial({ color: '#dce4ef', roughness: 0.82 }),
+  ];
+  const gangPoleMat = new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.5, metalness: 0.6 });
+  const gangBulbMat = new THREE.MeshBasicMaterial({ color: '#fde68a' });
+
+  const branchStep = route.mode === 'kota' ? 44 : 68;
+  for (let i = 24; i < SAMPLE_COUNT - 20; i += branchStep) {
+    const u = i / SAMPLE_COUNT;
+    if (isOnBridge(u)) continue;
+    const nearPoi = route.pois.some((p) => {
+      const d = Math.abs(p.u - u);
+      return d < 0.06 || d > 0.94;
+    });
+    if (nearPoi) continue;
+
+    const s = samples[i];
+    const sideMul: 1 | -1 = (Math.floor(i / branchStep) % 2 === 0) ? 1 : -1;
+    const isAlley = (Math.floor(i / branchStep) % 3 === 1);
+    const branchW = isAlley ? 3.8 : 7.0;
+    const branchLen = isAlley ? 34 + (i % 14) : 48 + (i % 22);
+
+    const outX = s.right.x * sideMul;
+    const outZ = s.right.z * sideMul;
+    const startX = s.point.x + outX * 7.85;
+    const startZ = s.point.z + outZ * 7.85;
+    const midX = startX + outX * (branchLen * 0.55);
+    const midZ = startZ + outZ * (branchLen * 0.55);
+    const endX = startX + outX * (branchLen + 8);
+    const endZ = startZ + outZ * (branchLen + 8);
+
+    // Ensure side street / gang never slices through another curve of the main loop
+    if (findClosest(midX, midZ).distSq < 290 || findClosest(endX, endZ).distSq < 360) continue;
+
+    const branchYaw = Math.atan2(outX, outZ);
+    const baseY = Math.max(-0.26, s.point.y);
+    const bg = new THREE.Group();
+    bg.position.set(startX, baseY, startZ);
+    bg.rotation.y = branchYaw;
+
+    // Gentle apron ramp bridging main asphalt (y=0.03) over curb/sidewalk to flat side road (y=0.145)
+    const apron = new THREE.Mesh(
+      new THREE.BoxGeometry(branchW + 1.4, 0.08, 3.8),
+      isAlley ? alleyConcreteMat : smallAsphaltMat,
+    );
+    apron.position.set(0, 0.115, 1.8);
+    apron.rotation.x = -0.025;
+    apron.receiveShadow = true;
+    bg.add(apron);
+
+    // Main branching road / gang slab
+    const slab = new THREE.Mesh(
+      new THREE.BoxGeometry(branchW, 0.12, branchLen),
+      isAlley ? alleyConcreteMat : smallAsphaltMat,
+    );
+    slab.position.set(0, 0.088, 3.6 + branchLen * 0.5);
+    slab.receiveShadow = true;
+    bg.add(slab);
+
+    if (!isAlley) {
+      // Narrow concrete sidewalks & dashed center stripe for jalan kecil
+      for (const sx of [-1, 1]) {
+        const sw = new THREE.Mesh(
+          new THREE.BoxGeometry(1.5, 0.16, branchLen),
+          sidewalkMaterial,
+        );
+        sw.position.set(sx * (branchW * 0.5 + 0.75), 0.11, 3.6 + branchLen * 0.5);
+        sw.receiveShadow = true;
+        bg.add(sw);
+      }
+      for (let dz = 6.5; dz < branchLen + 1; dz += 6.2) {
+        const dash = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.02, 2.8), laneDashMat);
+        dash.position.set(0, 0.155, dz);
+        bg.add(dash);
+      }
+      // Subtle intersection white stop line
+      const stopLine = new THREE.Mesh(new THREE.BoxGeometry(branchW - 0.8, 0.025, 0.35), laneDashMat);
+      stopLine.position.set(0, 0.155, 4.1);
+      bg.add(stopLine);
+    }
+
+    // Roadside houses / compact warung flanking the jalan kecil or gang
+    const houseStep = isAlley ? 10.5 : 13.5;
+    for (let hz = 10.5; hz < branchLen - 2; hz += houseStep) {
+      for (const hs of [-1, 1]) {
+        const hW = isAlley ? 5.2 : 6.8;
+        const hD = isAlley ? 6.4 : 7.8;
+        const hH = isAlley ? 3.8 + ((i + Math.round(hz)) % 3) * 0.9 : 4.8 + ((i + Math.round(hz)) % 3) * 1.4;
+        const hx = hs * (branchW * 0.5 + (isAlley ? 3.2 : 5.4));
+        const wx = startX + hx * Math.cos(branchYaw) + hz * Math.sin(branchYaw);
+        const wz = startZ - hx * Math.sin(branchYaw) + hz * Math.cos(branchYaw);
+        if (findClosest(wx, wz).distSq < 340) continue;
+
+        const wMat = houseWalls[(i + Math.round(hz) + (hs > 0 ? 1 : 0)) % houseWalls.length];
+        const house = new THREE.Mesh(new THREE.BoxGeometry(hW, hH, hD), wMat);
+        house.position.set(hx, hH * 0.5 + 0.05, hz);
+        house.receiveShadow = true;
+        bg.add(house);
+
+        const hRoof = new THREE.Mesh(
+          new THREE.ConeGeometry(Math.max(hW, hD) * 0.76, isAlley ? 2.1 : 2.6, 4),
+          (Math.round(hz) + i) % 2 === 0 ? roofTerracotta : roofGreen,
+        );
+        hRoof.position.set(hx, hH + (isAlley ? 1.05 : 1.3), hz);
+        hRoof.rotation.y = Math.PI / 4;
+        bg.add(hRoof);
+
+        addColliderLocal(startX, startZ, branchYaw, hx, hz, hW * 0.5 + 0.15, hD * 0.5 + 0.15, isAlley ? 'Rumah Gang' : 'Bangunan Jalan Kecil');
+      }
+      // Small street lamp along the alley/side street
+      const lp = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, 4.4, 6), gangPoleMat);
+      lp.position.set(branchW * 0.5 + 0.35, 2.2, hz - 2);
+      const lb = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.12, 0.25), gangBulbMat);
+      lb.position.set(branchW * 0.5 + 0.1, 4.35, hz - 2);
+      bg.add(lp, lb);
+    }
+
+    rootGroup.add(bg);
+    registerStream(bg, midX, midZ, isAlley ? 160 : 225);
+    roadBranches.push({
+      x1: s.point.x + outX * 7.6,
+      z1: s.point.z + outZ * 7.6,
+      x2: startX + outX * (branchLen + 3),
+      z2: startZ + outZ * (branchLen + 3),
+      kind: isAlley ? 'gang' : 'jalan',
+    });
+  }
+
+  // --- 5C. ICONIC RIAU MONUMENTS & GOVERNMENT OFFICES ---
+  const goldMat = new THREE.MeshStandardMaterial({ color: '#eab308', roughness: 0.24, metalness: 0.86 });
+  const marbleMat = new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.42, metalness: 0.08 });
+  const plazaMat = new THREE.MeshStandardMaterial({ color: '#d6d3cb', roughness: 0.78 });
+  const emeraldMat = new THREE.MeshStandardMaterial({ color: '#0f766e', roughness: 0.34, metalness: 0.35 });
+  const mosqueDomeMat = new THREE.MeshStandardMaterial({ color: '#059669', roughness: 0.28, metalness: 0.42 });
+  const officeGlassMat = new THREE.MeshStandardMaterial({ color: '#0284c7', roughness: 0.12, metalness: 0.76 });
+  const flagWhiteMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.7 });
+  const flagRedMat = new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.7 });
+  const fountainWaterMat = new THREE.MeshStandardMaterial({ color: '#0ea5e9', roughness: 0.12, metalness: 0.3 });
+
+  const makeFlagpole = (x: number, z: number) => {
+    const fg = new THREE.Group();
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, 10.5, 6), parapetMat);
+    pole.position.y = 5.25;
+    const redPart = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.65, 0.05), flagRedMat);
+    redPart.position.set(1.1, 9.85, 0);
+    const whitePart = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.65, 0.05), flagWhiteMat);
+    whitePart.position.set(1.1, 9.2, 0);
+    fg.add(pole, redPart, whitePart);
+    fg.position.set(x, 0, z);
+    return fg;
+  };
+
+  type LandmarkSpec = {
+    name: string;
+    uPref: number;
+    color: string;
+    hw: number;
+    hd: number;
+    build: () => THREE.Group;
+  };
+
+  const landmarkSpecs: LandmarkSpec[] = [
+    {
+      name: 'Tugu Zapin',
+      uPref: 0.11,
+      color: '#eab308',
+      hw: 7.2,
+      hd: 7.2,
+      build: () => {
+        const g = new THREE.Group();
+        const plaza = new THREE.Mesh(new THREE.CylinderGeometry(13.5, 14.5, 0.45, 24), plazaMat);
+        plaza.position.y = 0.22;
+        plaza.receiveShadow = true;
+        g.add(plaza);
+        const basinRim = new THREE.Mesh(new THREE.TorusGeometry(7.2, 0.55, 8, 28), marbleMat);
+        basinRim.rotation.x = Math.PI / 2;
+        basinRim.position.y = 0.65;
+        g.add(basinRim);
+        const pool = new THREE.Mesh(new THREE.CylinderGeometry(6.9, 6.9, 0.35, 24), fountainWaterMat);
+        pool.position.y = 0.45;
+        g.add(pool);
+        const ped1 = new THREE.Mesh(new THREE.CylinderGeometry(3.4, 4.4, 2.2, 8), marbleMat);
+        ped1.position.y = 1.4;
+        ped1.castShadow = true;
+        const ped2 = new THREE.Mesh(new THREE.CylinderGeometry(2.3, 3.0, 2.6, 8), emeraldMat);
+        ped2.position.y = 3.6;
+        g.add(ped1, ped2);
+        // Twin soaring gilded Zapin Malay dance ribbons
+        for (let k = 0; k < 2; k++) {
+          const arc = new THREE.Mesh(new THREE.TorusGeometry(5.6, 0.46, 10, 28, Math.PI * 1.18), goldMat);
+          arc.position.set(0, 9.2, 0);
+          arc.rotation.y = k * Math.PI + 0.4;
+          arc.rotation.z = -0.35;
+          arc.scale.set(0.72, 1.32, 0.72);
+          arc.castShadow = true;
+          g.add(arc);
+        }
+        const crown = new THREE.Mesh(new THREE.OctahedronGeometry(1.4, 1), goldMat);
+        crown.position.y = 16.5;
+        g.add(crown);
+        return g;
+      },
+    },
+    {
+      name: 'Kantor Gubernur Riau',
+      uPref: 0.29,
+      color: '#10b981',
+      hw: 11.5,
+      hd: 15.5,
+      build: () => {
+        const g = new THREE.Group();
+        const plaza = new THREE.Mesh(new THREE.BoxGeometry(27, 0.45, 36), plazaMat);
+        plaza.position.y = 0.22;
+        plaza.receiveShadow = true;
+        g.add(plaza);
+        const hall = new THREE.Mesh(new THREE.BoxGeometry(19, 11.5, 29), marbleMat);
+        hall.position.y = 6.0;
+        hall.castShadow = true;
+        hall.receiveShadow = true;
+        g.add(hall);
+        const windowBand = new THREE.Mesh(new THREE.BoxGeometry(19.3, 6.2, 24.5), officeGlassMat);
+        windowBand.position.y = 6.8;
+        g.add(windowBand);
+        // Portico pillars facing the main road (+X/-X side)
+        for (const pz of [-9, -5.5, -2, 2, 5.5, 9]) {
+          const col = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.55, 11.5, 10), marbleMat);
+          col.position.set(10.8, 6.0, pz);
+          g.add(col);
+        }
+        // Grand emerald-and-gold Riau Malay roof with Selembayung crossed crest tips
+        const roof = new THREE.Mesh(new THREE.ConeGeometry(18.5, 7.2, 4), emeraldMat);
+        roof.position.y = 15.2;
+        roof.rotation.y = Math.PI / 4;
+        roof.scale.set(0.9, 1, 1.38);
+        roof.castShadow = true;
+        g.add(roof);
+        for (const sz of [-11.5, 11.5]) {
+          const s1 = new THREE.Mesh(new THREE.BoxGeometry(0.35, 3.6, 0.35), goldMat);
+          s1.position.set(0, 18.8, sz);
+          s1.rotation.z = 0.45;
+          const s2 = s1.clone();
+          s2.rotation.z = -0.45;
+          g.add(s1, s2);
+        }
+        g.add(makeFlagpole(12.2, -4.5), makeFlagpole(12.2, 4.5));
+        return g;
+      },
+    },
+    {
+      name: 'Masjid Agung An-Nur',
+      uPref: 0.49,
+      color: '#059669',
+      hw: 13.5,
+      hd: 15.5,
+      build: () => {
+        const g = new THREE.Group();
+        const plaza = new THREE.Mesh(new THREE.BoxGeometry(31, 0.5, 35), plazaMat);
+        plaza.position.y = 0.25;
+        plaza.receiveShadow = true;
+        g.add(plaza);
+        const body = new THREE.Mesh(new THREE.BoxGeometry(22, 10.5, 22), marbleMat);
+        body.position.y = 5.5;
+        body.castShadow = true;
+        g.add(body);
+        const trimBand = new THREE.Mesh(new THREE.BoxGeometry(22.4, 1.1, 22.4), goldMat);
+        trimBand.position.y = 10.6;
+        g.add(trimBand);
+        // Central grand emerald dome + gold crescent finial
+        const mainDome = new THREE.Mesh(new THREE.SphereGeometry(6.8, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.62), mosqueDomeMat);
+        mainDome.position.y = 10.8;
+        mainDome.castShadow = true;
+        g.add(mainDome);
+        const spire = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.26, 4.2, 8), goldMat);
+        spire.position.y = 18.8;
+        g.add(spire);
+        // 4 smaller corner domes + 4 soaring minarets
+        for (const sx of [-1, 1]) {
+          for (const sz of [-1, 1]) {
+            const sd = new THREE.Mesh(new THREE.SphereGeometry(2.6, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.6), mosqueDomeMat);
+            sd.position.set(sx * 7.2, 10.8, sz * 7.2);
+            g.add(sd);
+            const min = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 1.25, 26, 10), marbleMat);
+            min.position.set(sx * 12.2, 13.0, sz * 12.2);
+            min.castShadow = true;
+            const bal = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.25, 0.9, 10), goldMat);
+            bal.position.set(sx * 12.2, 22.5, sz * 12.2);
+            const cap = new THREE.Mesh(new THREE.ConeGeometry(1.05, 4.2, 10), mosqueDomeMat);
+            cap.position.set(sx * 12.2, 28.0, sz * 12.2);
+            g.add(min, bal, cap);
+          }
+        }
+        return g;
+      },
+    },
+    {
+      name: 'Pustaka Soeman HS',
+      uPref: 0.69,
+      color: '#f59e0b',
+      hw: 10.5,
+      hd: 12.5,
+      build: () => {
+        const g = new THREE.Group();
+        const podium = new THREE.Mesh(new THREE.BoxGeometry(24, 1.4, 28), plazaMat);
+        podium.position.y = 0.7;
+        podium.receiveShadow = true;
+        g.add(podium);
+        const core = new THREE.Mesh(new THREE.BoxGeometry(11.5, 13.5, 17.5), officeGlassMat);
+        core.position.y = 8.0;
+        core.castShadow = true;
+        g.add(core);
+        // Dramatic sweeping open-book wings inspired by Malay rehal
+        for (const side of [-1, 1]) {
+          const wing = new THREE.Mesh(new THREE.BoxGeometry(11.5, 1.2, 21.5), marbleMat);
+          wing.position.set(side * 5.8, 16.5, 0);
+          wing.rotation.z = side * 0.42;
+          wing.castShadow = true;
+          const trim = new THREE.Mesh(new THREE.BoxGeometry(11.8, 0.45, 22.0), goldMat);
+          trim.position.set(side * 5.8, 17.15, 0);
+          trim.rotation.z = side * 0.42;
+          g.add(wing, trim);
+        }
+        // Vertical golden facade ribs
+        for (let rz = -7; rz <= 7; rz += 3.5) {
+          const rib = new THREE.Mesh(new THREE.BoxGeometry(12.2, 13.6, 0.35), goldMat);
+          rib.position.set(0, 8.0, rz);
+          g.add(rib);
+        }
+        return g;
+      },
+    },
+    {
+      name: 'Menara Dang Merdu',
+      uPref: 0.85,
+      color: '#0ea5e9',
+      hw: 9.5,
+      hd: 9.5,
+      build: () => {
+        const g = new THREE.Group();
+        const podium = new THREE.Mesh(new THREE.BoxGeometry(21, 5.2, 21), plazaMat);
+        podium.position.y = 2.6;
+        podium.receiveShadow = true;
+        g.add(podium);
+        const tower = new THREE.Mesh(new THREE.BoxGeometry(12.2, 42, 12.2), officeGlassMat);
+        tower.position.y = 26.0;
+        tower.castShadow = true;
+        g.add(tower);
+        for (let fy = 9; fy <= 45; fy += 6) {
+          const band = new THREE.Mesh(new THREE.BoxGeometry(12.6, 0.65, 12.6), parapetMat);
+          band.position.y = fy;
+          g.add(band);
+        }
+        // Sloped golden crown inspired by Selembayung
+        const crown = new THREE.Mesh(new THREE.BoxGeometry(12.8, 4.6, 12.8), goldMat);
+        crown.position.y = 48.2;
+        crown.rotation.z = 0.22;
+        g.add(crown);
+        const spire = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.45, 9, 8), goldMat);
+        spire.position.y = 54.0;
+        g.add(spire);
+        return g;
+      },
+    },
+  ];
+
+  landmarkSpecs.forEach((spec, idx) => {
+    // Search around preferred u and outward offsets so landmarks sit safely beside the road with zero overlap
+    let placed = false;
+    for (let attempt = 0; attempt < 24 && !placed; attempt++) {
+      const uTry = ((spec.uPref + (attempt % 2 === 0 ? 1 : -1) * Math.floor(attempt / 2) * 0.025) % 1 + 1) % 1;
+      if (isOnBridge(uTry)) continue;
+      const nearPoi = route.pois.some((p) => {
+        const d = Math.abs(p.u - uTry);
+        return d < 0.05 || d > 0.95;
+      });
+      if (nearPoi) continue;
+      const s = sampleAt(uTry);
+      const sideMul = (idx + attempt) % 2 === 0 ? -1 : 1;
+      const offsetDist = 36 + (attempt % 3) * 7;
+      const lx = s.point.x + s.right.x * sideMul * offsetDist;
+      const lz = s.point.z + s.right.z * sideMul * offsetDist;
+      if (findClosest(lx, lz).distSq < 680) continue;
+      const tooCloseOther = landmarks.some((m) => (m.x - lx) ** 2 + (m.z - lz) ** 2 < 2500);
+      if (tooCloseOther) continue;
+
+      const obj = spec.build();
+      obj.position.set(lx, Math.max(-0.28, s.point.y - 0.5), lz);
+      obj.rotation.y = s.yaw + (sideMul > 0 ? Math.PI : 0);
+      rootGroup.add(obj);
+      registerStream(obj, lx, lz, 420);
+      colliders.push({ x: lx, z: lz, yaw: obj.rotation.y, hw: spec.hw, hd: spec.hd, label: spec.name });
+      landmarks.push({ x: lx, z: lz, name: spec.name, color: spec.color });
+      placed = true;
+    }
+  });
 
   // Background tropical oil-palm & forest belt (authentic Riau silhouette!)
   for (let i = 0; i < 96; i++) {
@@ -705,6 +1176,7 @@ export function buildWorld(
     head.position.set(sideMul * 1.65, 6.22, 0);
     lampG.add(pole, arm, head);
     rootGroup.add(lampG);
+    registerStream(lampG, lampG.position.x, lampG.position.z, 165);
   }
 
   // --- 8. POIs: POOL DEPO, HALTE/TERMINAL, RUMAH MAKAN, SPBU + BENGKEL ---
@@ -801,6 +1273,7 @@ export function buildWorld(
       );
       trim.position.set(-5.6, 5.6, 0);
       g.add(trim);
+      addColliderLocal(shelterPos.x, shelterPos.z, s.yaw, -5.6, 0, 5.05, 8.05, 'Gudang Pool Depo');
     } else if (poi.kind === 'spbu') {
       const canopy = new THREE.Mesh(
         new THREE.BoxGeometry(9.2, 0.72, 17),
@@ -819,6 +1292,7 @@ export function buildWorld(
         const col = new THREE.Mesh(new THREE.BoxGeometry(0.46, 5.4, 0.46), poleMat);
         col.position.set(-4.8, 2.7, cz);
         g.add(col);
+        addColliderLocal(shelterPos.x, shelterPos.z, s.yaw, -4.8, cz, 0.35, 0.35, 'Tiang SPBU');
       }
       for (const pz of [-3.5, 3.5]) {
         const pump = new THREE.Mesh(
@@ -827,6 +1301,7 @@ export function buildWorld(
         );
         pump.position.set(-4.2, 1.05, pz);
         g.add(pump);
+        addColliderLocal(shelterPos.x, shelterPos.z, s.yaw, -4.2, pz, 0.58, 0.75, 'Pompa SPBU');
       }
       const workshop = new THREE.Mesh(
         new THREE.BoxGeometry(6.5, 4.4, 9.5),
@@ -834,12 +1309,14 @@ export function buildWorld(
       );
       workshop.position.set(-10.2, 2.2, -3.5);
       g.add(workshop);
+      addColliderLocal(shelterPos.x, shelterPos.z, s.yaw, -10.2, -3.5, 3.3, 4.8, 'Bengkel SPBU');
       const lodge = new THREE.Mesh(
         new THREE.BoxGeometry(5.8, 3.6, 7.0),
         new THREE.MeshStandardMaterial({ color: '#d4c8b4', roughness: 0.78 }),
       );
       lodge.position.set(-10.2, 1.8, 6.2);
       g.add(lodge);
+      addColliderLocal(shelterPos.x, shelterPos.z, s.yaw, -10.2, 6.2, 2.95, 3.55, 'Penginapan SPBU');
     } else if (poi.kind === 'rm') {
       const hall = new THREE.Mesh(
         new THREE.BoxGeometry(9.0, 4.5, 13.5),
@@ -848,6 +1325,7 @@ export function buildWorld(
       hall.position.set(-5.6, 2.25, 0);
       hall.castShadow = true;
       g.add(hall);
+      addColliderLocal(shelterPos.x, shelterPos.z, s.yaw, -5.6, 0, 4.55, 6.8, 'Rumah Makan');
       const roof = new THREE.Mesh(
         new THREE.ConeGeometry(8.8, 4.4, 4),
         new THREE.MeshStandardMaterial({ color: '#c2410c', roughness: 0.6 }),
@@ -877,6 +1355,7 @@ export function buildWorld(
       const backGlass = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.5, 6.2), glassMat);
       backGlass.position.set(-1.0, 1.55, 0);
       g.add(backGlass);
+      addColliderLocal(shelterPos.x, shelterPos.z, s.yaw, -1.0, 0, 0.38, 3.3, 'Halte Bus');
       const signPole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 3.7, 8), poleMat);
       signPole.position.set(1.1, 1.85, 3.8);
       g.add(signPole);
@@ -952,6 +1431,7 @@ export function buildWorld(
     greenMesh.rotation.y = Math.PI;
     g.add(post, arm, housing, redMesh, amberMesh, greenMesh);
     rootGroup.add(g);
+    registerStream(g, s.point.x, s.point.z, 225);
     return {
       u,
       group: g,
@@ -981,12 +1461,24 @@ export function buildWorld(
     facadeMaterials,
     pois,
     lights,
+    colliders,
+    roadBranches,
+    landmarks,
     skyMaterial,
     sunDisc,
     moonDisc,
     sampleAt,
     findClosest,
     isOnBridge,
+    updateStreaming(playerX: number, playerZ: number) {
+      for (let i = 0; i < streamItems.length; i++) {
+        const it = streamItems[i];
+        const dx = it.x - playerX;
+        const dz = it.z - playerZ;
+        const show = dx * dx + dz * dz <= it.maxDistSq;
+        if (it.obj.visible !== show) it.obj.visible = show;
+      }
+    },
     dispose() {
       scene.remove(rootGroup);
       rootGroup.traverse((obj) => {

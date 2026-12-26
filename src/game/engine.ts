@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { BusAudioEngine } from './audio';
 import { buildBusModel, type BuiltBus } from './busBuilder';
-import { fetchOsrmRiauRoute, getFallbackRoute, getGeoAtU, getStreetNameAtU } from './osrm';
+import { NavVoiceAssistant } from './navVoice';
+import { fetchOsrmRiauRoute, getFallbackRoute, getGeoAtU, getStreetNameAtU, resolveRouteDef } from './osrm';
 import { clearSaveData, loadSaveData, persistSaveData } from './storage';
 import { createProceduralTextures, type ProceduralTexturePack } from './textures';
 import {
@@ -22,6 +23,7 @@ import {
   type HornMode,
   type HudSnapshot,
   type MissionMode,
+  type NavAction,
   type SaveData,
   type SteerControlMode,
   type TimePreset,
@@ -53,6 +55,7 @@ interface TrafficCar {
   blinkerR: THREE.Mesh;
   wheels: THREE.Object3D[];
   smoothPitch: number;
+  damageTimer: number;
   passCooldown: number;
 }
 
@@ -163,6 +166,7 @@ export class TrayekEropaEngine {
   private mode: GameMode = 'title';
   private previewBusId: string | null = null;
   private missionMode: MissionMode = 'kota';
+  private activeRouteId = 'pku-sudirman';
 
   // Vehicle physics
   private pos = new THREE.Vector3();
@@ -178,11 +182,14 @@ export class TrayekEropaEngine {
   private kneelY = 0;
   private rpmRatio = 0;
   private manualGear = false;
-  private gearIndex = 1;
+  private gearIndex = 1; // -1 = R, 0 = N, 1..6 = M1..M6
+  private autoDriveMode: 'R' | 'N' | 'D' = 'D';
   private lastGear = 1;
   private shiftTimer = 0;
   private shiftCooldown = 0;
   private airPressure = 100;
+  private airBrake = false;
+  private airBrakeHintCooldown = 0;
   private braking = false;
   private brakeApplied = false;
   private retarder = false;
@@ -191,6 +198,9 @@ export class TrayekEropaEngine {
   private blinker: BlinkerState = 'off';
   private blinkerTimer = 0;
   private blinkerPhase = false;
+  private blinkerArmed = false;
+  private blinkerTurnedAccum = 0;
+  private damageSmokeAccum = 0;
   private headlightsManual = false;
   private headlightsActive = false;
   private wipersOn = false;
@@ -206,6 +216,13 @@ export class TrayekEropaEngine {
   private titleOrbit = 0;
   private garageOrbit = 0.7;
   private shake = 0;
+  private camYawOffset = 0;
+  private camPitchOffset = 0;
+  private camZoom = 1.0;
+  private camLastDragAt = 0;
+  private camLastTapAt = 0;
+  private camPinchDist = 0;
+  private camPointers = new Map<number, { x: number; y: number }>();
 
   // Mission / POI state
   private nextPoiIdx = 1; // 0 is Pool Depo, start heading to first stop
@@ -253,7 +270,20 @@ export class TrayekEropaEngine {
   private hudAccum = 0;
   private mirrorFrame = 0;
   private saveAccum = 0;
+  private streamAccum = 0;
   private disposed = false;
+
+  // Turn-by-turn Maps Assistant & 3D road chevron arrows
+  private navVoice: NavVoiceAssistant;
+  private navChevrons: THREE.Mesh[] = [];
+  private navAnimPhase = 0;
+  private navAction: NavAction = 'straight';
+  private navInstruction = 'Lurus terus';
+  private navDistanceM = 120;
+  private navTargetStreet = '';
+  private lastNavVoiceKey = '';
+  private lastNavOffRoadAt = 0;
+  private lastNavChimeAt = 0;
 
   constructor(
     container: HTMLElement,
@@ -270,10 +300,12 @@ export class TrayekEropaEngine {
     this.weather = this.save.preferences.weather;
     this.trafficMode = this.save.preferences.trafficMode ?? 'normal';
     this.missionMode = this.save.preferences.missionMode;
+    this.activeRouteId = this.save.preferences.routeId ?? (this.missionMode === 'akap' ? 'akap-kampar' : 'pku-sudirman');
     this.applyTimePresetClock(this.timePreset);
 
     this.audio = new BusAudioEngine();
     this.audio.setMuted(this.save.preferences.muted);
+    this.navVoice = new NavVoiceAssistant();
 
     this.isSoftwareGl = (() => {
       try {
@@ -345,8 +377,8 @@ export class TrayekEropaEngine {
     this.tex = createProceduralTextures(maxAniso);
 
     // Load immediate Riau fallback route first (zero blank screen), then upgrade to live OSRM!
-    this.world = buildWorld(this.scene, this.tex, getFallbackRoute(this.missionMode));
-    void this.loadLiveOsrmRoute(this.missionMode);
+    this.world = buildWorld(this.scene, this.tex, getFallbackRoute(this.activeRouteId));
+    void this.loadLiveOsrmRoute(this.activeRouteId);
 
     // Rain particles
     const rainCount = 1100;
@@ -368,10 +400,12 @@ export class TrayekEropaEngine {
     this.buildTraffic();
     this.buildWalkers();
     this.buildPuffPool();
+    this.buildNavChevrons();
 
     this.placeBusAtPool();
     this.spawnBus(this.save.activeBusId);
     this.updatePoiBeacons();
+    this.world.updateStreaming(this.pos.x, this.pos.z);
 
     if (!this.isSoftwareGl) this.renderer.compile(this.scene, this.camera);
 
@@ -381,6 +415,14 @@ export class TrayekEropaEngine {
     window.addEventListener('blur', this.handleBlur);
     window.addEventListener('gamepadconnected', this.handleGamepadConnect);
     window.addEventListener('gamepaddisconnected', this.handleGamepadDisconnect);
+    this.renderer.domElement.style.touchAction = 'none';
+    this.renderer.domElement.style.cursor = 'grab';
+    this.renderer.domElement.addEventListener('pointerdown', this.handleCamPointerDown);
+    window.addEventListener('pointermove', this.handleCamPointerMove);
+    window.addEventListener('pointerup', this.handleCamPointerUp);
+    window.addEventListener('pointercancel', this.handleCamPointerUp);
+    this.renderer.domElement.addEventListener('wheel', this.handleCamWheel, { passive: false });
+    this.renderer.domElement.addEventListener('contextmenu', this.handleCanvasContextMenu);
     this.renderer.domElement.addEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.addEventListener('webglcontextrestored', this.handleContextRestored);
 
@@ -397,9 +439,9 @@ export class TrayekEropaEngine {
     this.movingPax = [];
   }
 
-  private async loadLiveOsrmRoute(mode: MissionMode): Promise<void> {
-    const live = await fetchOsrmRiauRoute(mode);
-    if (this.disposed || this.missionMode !== mode) return;
+  private async loadLiveOsrmRoute(routeId: string): Promise<void> {
+    const live = await fetchOsrmRiauRoute(routeId);
+    if (this.disposed || this.activeRouteId !== live.id) return;
     if (live.source === 'osrm-live') {
       // Preserve player's normalized road progress so switching to live OSRM never teleports mid-drive
       const prevClosest = this.world.findClosest(this.pos.x, this.pos.z);
@@ -421,17 +463,21 @@ export class TrayekEropaEngine {
       }
       this.updatePoiBeacons();
       this.updateLedToNextPoi();
+      this.world.updateStreaming(this.pos.x, this.pos.z);
       this.emitHud();
       this.toast(`Peta OSRM Riau aktif: ${live.title} (${live.realKm} km)`, 'success');
     }
   }
 
-  public switchMissionMode(mode: MissionMode): void {
-    this.missionMode = mode;
-    this.save.preferences.missionMode = mode;
+  public switchRoute(routeId: string): void {
+    const def = resolveRouteDef(routeId);
+    this.activeRouteId = def.id;
+    this.missionMode = def.mode;
+    this.save.preferences.missionMode = def.mode;
+    this.save.preferences.routeId = def.id;
     persistSaveData(this.save);
     this.world.dispose();
-    this.world = buildWorld(this.scene, this.tex, getFallbackRoute(mode));
+    this.world = buildWorld(this.scene, this.tex, getFallbackRoute(def.id));
     this.clearMovingPassengers();
     this.nextPoiIdx = 1;
     this.doorsOpen = false;
@@ -443,14 +489,19 @@ export class TrayekEropaEngine {
     this.engineOn = false;
     this.engineStarting = false;
     this.starterTimer = 0;
-    this.stopTimeLeft = mode === 'akap' ? 120 : 85;
+    this.stopTimeLeft = def.mode === 'akap' ? 120 : 85;
     this.placeBusAtPool();
     this.updatePoiBeacons();
     this.updateLedToNextPoi();
-    void this.loadLiveOsrmRoute(mode);
+    this.world.updateStreaming(this.pos.x, this.pos.z);
+    void this.loadLiveOsrmRoute(def.id);
     this.onSaveChange({ ...this.save });
     this.emitHud();
-    this.toast(mode === 'akap' ? 'Misi AKAP Lintas Riau dimulai — starter mesin dulu (K)' : 'Misi Bus Kota dimulai — starter mesin dulu (K)', 'info');
+    this.toast(`Rute ${def.title} (${def.region}) dimuat — starter mesin dulu (K)`, 'info');
+  }
+
+  public switchMissionMode(mode: MissionMode): void {
+    this.switchRoute(mode === 'akap' ? 'akap-kampar' : 'pku-sudirman');
   }
 
   private placeBusAtPool(): void {
@@ -521,7 +572,7 @@ export class TrayekEropaEngine {
   }
 
   private buildPuffPool(): void {
-    for (let i = 0; i < 32; i++) {
+    for (let i = 0; i < 56; i++) {
       const mat = new THREE.MeshBasicMaterial({
         color: '#94a3b8',
         transparent: true,
@@ -593,7 +644,8 @@ export class TrayekEropaEngine {
 
     const makeWheel = (tx: number, tz: number, scale = 1): THREE.Group => {
       const wg = new THREE.Group();
-      wg.position.set(tx, 0.35 * scale, tz);
+      // Matches exact outer radius of wheelShoulderGeo (0.31 + 0.05 = 0.36) so tires sit flush on asphalt
+      wg.position.set(tx, 0.36 * scale, tz);
       wg.scale.setScalar(scale);
       const t = new THREE.Mesh(wheelTireGeo, tireMat);
       const shL = new THREE.Mesh(wheelShoulderGeo, tireMat);
@@ -809,10 +861,13 @@ export class TrayekEropaEngine {
           transparent: true,
           opacity: 0.56,
           depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
         }),
       );
       shadowQuad.rotation.x = -Math.PI / 2;
-      shadowQuad.position.set(0, 0.03, isTruck ? -0.1 : 0);
+      shadowQuad.position.set(0, 0.012, isTruck ? -0.1 : 0);
       g.add(shadowQuad);
 
       const dir: 1 | -1 = i % 2 === 0 ? 1 : -1;
@@ -835,6 +890,7 @@ export class TrayekEropaEngine {
         blinkerR,
         wheels,
         smoothPitch: 0,
+        damageTimer: 0,
         passCooldown: 0,
       });
     }
@@ -992,22 +1048,28 @@ export class TrayekEropaEngine {
   }
 
   // --- PUBLIC ACTIONS ---
-  public startPlaying(mission?: MissionMode): void {
+  public startPlaying(mission?: MissionMode, routeId?: string): void {
     this.audio.unlock();
     const fromTitle = this.mode === 'title';
-    if (mission && mission !== this.missionMode) {
+    if (routeId && routeId !== this.activeRouteId) {
+      this.switchRoute(routeId);
+    } else if (mission && mission !== this.missionMode) {
       this.switchMissionMode(mission);
     }
     this.mode = 'playing';
     this.previewBusId = null;
     this.spawnBus(this.save.activeBusId);
+    this.audio.unlock();
+    this.navVoice.unlock();
     if (fromTitle) {
       this.engineOn = false;
       this.engineStarting = false;
       this.starterTimer = 0;
-      this.toast(`Rute: ${this.world.route.title} — tekan Starter (K) untuk menyalakan mesin!`, 'info');
+      this.toast(`Rute: ${this.world.route.title} — ketuk Starter untuk menyalakan mesin!`, 'info');
+      this.lastNavVoiceKey = '';
+      this.navVoice.speak(`Rute ${this.world.route.title}. Nyalakan mesin untuk memulai perjalanan.`);
     } else if (!this.engineOn) {
-      this.toast('Mesin mati — tekan Starter (K) untuk mulai berjalan', 'info');
+      this.toast('Mesin mati — ketuk Starter untuk mulai berjalan', 'info');
     } else {
       this.toast(`Rute: ${this.world.route.title} — ikuti panah!`, 'info');
     }
@@ -1228,7 +1290,7 @@ export class TrayekEropaEngine {
       this.engineStarting = false;
       this.starterTimer = 0;
       this.advanceActivePoiIfAt('spbu');
-      this.toast('Istirahat tidur selesai · Energi 100%! Tekan Starter (K) untuk lanjut', 'success');
+      this.toast('Istirahat tidur selesai · Energi 100%! Ketuk Starter untuk lanjut', 'success');
     }
     persistSaveData(this.save);
     this.onSaveChange({ ...this.save });
@@ -1294,6 +1356,7 @@ export class TrayekEropaEngine {
       points.push({ x: p.x, z: p.z });
     }
     return {
+      routeId: this.world.route.id,
       routeTitle: this.world.route.title,
       routeSource: this.world.route.source,
       realKm: this.world.route.realKm,
@@ -1361,13 +1424,102 @@ export class TrayekEropaEngine {
   public cycleCamera(): void {
     this.audio.unlock();
     this.cameraView = ((this.cameraView + 1) % 4) as CameraView;
+    this.camYawOffset = 0;
+    this.camPitchOffset = 0;
+    this.camZoom = 1.0;
     this.toast(CAMERA_LABELS[this.cameraView], 'info');
   }
+
+  public resetCameraView(): void {
+    this.camYawOffset = 0;
+    this.camPitchOffset = 0;
+    this.camZoom = 1.0;
+    this.toast('Sudut kamera direset', 'info');
+  }
+
+  private handleCanvasContextMenu = (e: MouseEvent): void => {
+    e.preventDefault();
+  };
+
+  private handleCamPointerDown = (e: PointerEvent): void => {
+    if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 2) return;
+    this.camPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    this.camLastDragAt = performance.now();
+    if (this.camPointers.size === 1) {
+      this.renderer.domElement.style.cursor = 'grabbing';
+      const now = performance.now();
+      if (now - this.camLastTapAt < 300) {
+        this.camYawOffset = 0;
+        this.camPitchOffset = 0;
+        this.camZoom = 1.0;
+      }
+      this.camLastTapAt = now;
+    } else if (this.camPointers.size === 2) {
+      const pts = Array.from(this.camPointers.values());
+      this.camPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    }
+  };
+
+  private handleCamPointerMove = (e: PointerEvent): void => {
+    const prev = this.camPointers.get(e.pointerId);
+    if (!prev) return;
+    const dx = e.clientX - prev.x;
+    const dy = e.clientY - prev.y;
+    prev.x = e.clientX;
+    prev.y = e.clientY;
+    this.camLastDragAt = performance.now();
+
+    if (this.camPointers.size >= 2) {
+      const pts = Array.from(this.camPointers.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (this.camPinchDist > 12 && dist > 12) {
+        const factor = this.camPinchDist / dist;
+        this.camZoom = THREE.MathUtils.clamp(this.camZoom * factor, 0.62, 1.9);
+      }
+      this.camPinchDist = dist;
+      return;
+    }
+
+    if (this.mode === 'garage') {
+      this.garageOrbit -= dx * 0.0075;
+      this.camPitchOffset = THREE.MathUtils.clamp(this.camPitchOffset + dy * 0.005, -0.25, 0.68);
+    } else if (this.mode === 'title') {
+      this.titleOrbit -= dx * 0.0065;
+      this.camPitchOffset = THREE.MathUtils.clamp(this.camPitchOffset + dy * 0.0045, -0.22, 0.55);
+    } else if (this.cameraView === 3) {
+      this.orbitAngle -= dx * 0.0075;
+      this.camPitchOffset = THREE.MathUtils.clamp(this.camPitchOffset + dy * 0.005, -0.28, 0.85);
+    } else if (this.cameraView === 1) {
+      // Cockpit: look left/right at side mirrors & up/down inside cabin
+      this.camYawOffset = THREE.MathUtils.clamp(this.camYawOffset - dx * 0.006, -1.85, 1.85);
+      this.camPitchOffset = THREE.MathUtils.clamp(this.camPitchOffset - dy * 0.0045, -0.38, 0.45);
+    } else {
+      // Chase & Door: free 360-degree orbit around the bus!
+      this.camYawOffset -= dx * 0.0072;
+      this.camPitchOffset = THREE.MathUtils.clamp(this.camPitchOffset + dy * 0.0052, -0.22, 0.88);
+    }
+  };
+
+  private handleCamPointerUp = (e: PointerEvent): void => {
+    this.camPointers.delete(e.pointerId);
+    if (this.camPointers.size < 2) this.camPinchDist = 0;
+    if (this.camPointers.size === 0) {
+      this.renderer.domElement.style.cursor = 'grab';
+    }
+  };
+
+  private handleCamWheel = (e: WheelEvent): void => {
+    e.preventDefault();
+    this.camLastDragAt = performance.now();
+    this.camZoom = THREE.MathUtils.clamp(this.camZoom + Math.sign(e.deltaY) * 0.08, 0.62, 1.9);
+  };
 
   public setBlinker(state: BlinkerState): void {
     this.audio.unlock();
     this.blinker = this.blinker === state ? 'off' : state;
     this.blinkerTimer = 0;
+    this.blinkerArmed = false;
+    this.blinkerTurnedAccum = 0;
     this.blinkerPhase = this.blinker !== 'off';
     if (this.blinker !== 'off') this.audio.playBlinkerClick(true);
   }
@@ -1395,26 +1547,99 @@ export class TrayekEropaEngine {
     this.manualGear = !this.manualGear;
     this.save.preferences.manualGearOverride[this.bus.spec.id] = this.manualGear;
     if (this.manualGear) {
-      this.gearIndex = Math.max(1, Math.min(6, 1 + Math.floor((Math.abs(this.speed) * 3.6) / 14)));
+      if (this.speed < -0.2) this.gearIndex = -1;
+      else if (Math.abs(this.speed) < 0.25 && this.autoDriveMode === 'N') this.gearIndex = 0;
+      else this.gearIndex = Math.max(1, Math.min(6, 1 + Math.floor((Math.abs(this.speed) * 3.6) / 14)));
+    } else {
+      this.autoDriveMode = this.gearIndex === -1 ? 'R' : this.gearIndex === 0 ? 'N' : 'D';
+      if (this.gearIndex < 1) this.gearIndex = 1;
     }
     persistSaveData(this.save);
-    this.toast(this.manualGear ? 'Transmisi Non-Matik / Manual (Q/E)' : 'Transmisi Matik / Otomatis', 'info');
+    this.toast(this.manualGear ? 'Persneling Manual (R · N · 1–6 / Q-E)' : 'Transmisi Matik (R · N · D)', 'info');
+    this.emitHud();
+  }
+
+  public setGear(target: number): void {
+    this.audio.unlock();
+    const clamped = Math.max(-1, Math.min(6, Math.round(target)));
+    if (clamped === -1 && this.speed > 2.2) {
+      this.toast('Hentikan bus dulu sebelum masuk gigi Mundur (R)!', 'warning');
+      return;
+    }
+    if (clamped > 0 && this.speed < -2.2) {
+      this.toast('Hentikan bus dulu sebelum pindah ke gigi maju!', 'warning');
+      return;
+    }
+    if (!this.manualGear) {
+      this.setAutoDrive(clamped === -1 ? 'R' : clamped === 0 ? 'N' : 'D');
+      return;
+    }
+    if (clamped !== this.gearIndex) {
+      const down = clamped < this.gearIndex;
+      this.gearIndex = clamped;
+      this.shiftTimer = 0.24;
+      this.shiftCooldown = 0.3;
+      if (down && clamped >= 1 && this.engineOn) {
+        this.rpmRatio = Math.min(0.95, this.rpmRatio + 0.14);
+      }
+      this.audio.playGearShiftPuff(0.055);
+      if (clamped === -1) this.toast('Gigi Mundur (R) — injak Gas untuk mundur', 'info');
+      else if (clamped === 0) this.toast('Gigi Netral (N)', 'info');
+      this.emitHud();
+    }
+  }
+
+  public setAutoDrive(mode: 'R' | 'N' | 'D'): void {
+    this.audio.unlock();
+    if (mode === 'R' && this.speed > 2.2) {
+      this.toast('Hentikan bus dulu sebelum pindah ke Mundur (R)!', 'warning');
+      return;
+    }
+    if (mode === 'D' && this.speed < -2.2) {
+      this.toast('Hentikan bus dulu sebelum pindah ke Maju (D)!', 'warning');
+      return;
+    }
+    if (mode !== this.autoDriveMode) {
+      this.autoDriveMode = mode;
+      if (mode === 'D' && this.gearIndex < 1) this.gearIndex = 1;
+      this.shiftTimer = 0.2;
+      this.audio.playGearShiftPuff(0.05);
+      this.toast(
+        mode === 'R'
+          ? 'Posisi Mundur (R) — injak Gas untuk mundur'
+          : mode === 'N'
+          ? 'Posisi Netral (N)'
+          : 'Posisi Jalan (D)',
+        'info',
+      );
+      this.emitHud();
+    }
   }
 
   public shiftGear(delta: -1 | 1): void {
-    if (!this.manualGear) return;
     this.audio.unlock();
-    const next = Math.max(1, Math.min(6, this.gearIndex + delta));
-    if (next !== this.gearIndex) {
-      this.gearIndex = next;
-      this.shiftTimer = 0.28;
-      this.shiftCooldown = 0.35;
-      if (delta < 0 && this.engineOn) {
-        // Smooth rev-match blip on downshift
-        this.rpmRatio = Math.min(0.95, this.rpmRatio + 0.16);
-      }
-      this.audio.playGearShiftPuff(0.055);
+    if (!this.manualGear) {
+      const order: ('R' | 'N' | 'D')[] = ['R', 'N', 'D'];
+      const idx = order.indexOf(this.autoDriveMode);
+      const next = order[Math.max(0, Math.min(2, idx + delta))];
+      this.setAutoDrive(next);
+      return;
     }
+    this.setGear(this.gearIndex + delta);
+  }
+
+  public toggleAirBrake(): void {
+    this.audio.unlock();
+    this.airBrake = !this.airBrake;
+    if (this.airBrake) {
+      this.audio.playAirHiss(0.16);
+      this.airPressure = Math.max(12, this.airPressure - 5);
+      this.toast('Rem Angin AKTIF — bus ditahan halus & aman', 'info');
+    } else {
+      this.audio.playAirHiss(0.09);
+      this.toast('Rem Angin dilepas — siap jalan', 'success');
+    }
+    this.emitHud();
   }
 
   public setSteerMode(mode: SteerControlMode): void {
@@ -1569,6 +1794,8 @@ export class TrayekEropaEngine {
     else if (k === 'k') this.toggleEngineStarter();
     else if (k === 'q') this.shiftGear(-1);
     else if (k === 'e') this.shiftGear(1);
+    else if (k === 'u') this.toggleAirBrake();
+    else if (k === 'n') this.setGear(0);
     else if (k === 't') this.cycleTrafficMode();
     else if (k === 'f') this.resetBusOnRoad();
   };
@@ -1583,6 +1810,9 @@ export class TrayekEropaEngine {
     this.keys = {};
     this.touch = { left: false, right: false, gas: false, brake: false };
     this.wheelSteerInput = 0;
+    this.camPointers.clear();
+    this.camPinchDist = 0;
+    this.renderer.domElement.style.cursor = 'grab';
     this.setHorn(false);
   };
 
@@ -1836,6 +2066,142 @@ export class TrayekEropaEngine {
     this.bus.trailerWheels?.forEach((w) => (w.spin.rotation.x += (this.speed * dt) / 0.53));
   }
 
+  private spawnImpactSparks(x: number, y: number, z: number, count: number): void {
+    for (let i = 0; i < count; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 2.5 + Math.random() * 6.5;
+      const isDebris = i % 3 === 0;
+      this.spawnPuff(
+        x + (Math.random() - 0.5) * 0.4,
+        y + (Math.random() - 0.3) * 0.4,
+        z + (Math.random() - 0.5) * 0.4,
+        Math.cos(ang) * spd,
+        2.0 + Math.random() * 3.8,
+        Math.sin(ang) * spd,
+        isDebris ? '#475569' : i % 2 === 0 ? '#facc15' : '#f97316',
+        isDebris ? 0.65 : 0.34,
+        isDebris ? 0.72 : 0.34,
+        isDebris ? 2.1 : 0.4,
+        isDebris ? 0.52 : 0.92,
+      );
+    }
+  }
+
+  private resolveWorldCollisions(
+    fx: number,
+    fz: number,
+    busHealth: { engine: number; brakes: number; body: number; tempC: number },
+    closest: { sample: { u: number; right: THREE.Vector3 }; lateral: number },
+  ): void {
+    const busHalfW = this.bus.spec.width * 0.5;
+    const busOffsets = [-this.bus.spec.length * 0.22, this.bus.midOffsetZ, this.bus.frontOffsetZ - 0.9];
+    let hitLabel = '';
+    let hitX = this.pos.x;
+    let hitZ = this.pos.z;
+    let maxImpact = 0;
+
+    // 1. Solid OBB collisions against Pool Depo warehouse, SPBU workshop/lodge/pumps, RM, Halte, buildings & bridge pylons
+    for (const col of this.world.colliders) {
+      // Quick broad-phase rejection
+      if (Math.hypot(this.pos.x - col.x, this.pos.z - col.z) > col.hw + col.hd + this.bus.spec.length) {
+        continue;
+      }
+      const cosY = Math.cos(col.yaw);
+      const sinY = Math.sin(col.yaw);
+
+      for (const bo of busOffsets) {
+        const bx = this.pos.x + fx * bo;
+        const bz = this.pos.z + fz * bo;
+        const dx = bx - col.x;
+        const dz = bz - col.z;
+        // Transform into collider local space (inverse of rotation.y = col.yaw)
+        const lx = dx * cosY - dz * sinY;
+        const lz = dx * sinY + dz * cosY;
+
+        const cx = THREE.MathUtils.clamp(lx, -col.hw, col.hw);
+        const cz = THREE.MathUtils.clamp(lz, -col.hd, col.hd);
+        const ex = lx - cx;
+        const ez = lz - cz;
+        const distSq = ex * ex + ez * ez;
+
+        if (distSq < busHalfW * busHalfW) {
+          let lnx = 0;
+          let lnz = 0;
+          let pen = 0;
+          if (distSq > 0.00001) {
+            const d = Math.sqrt(distSq);
+            lnx = ex / d;
+            lnz = ez / d;
+            pen = busHalfW - d;
+          } else {
+            // Center inside box — push out nearest face
+            const px = col.hw - Math.abs(lx);
+            const pz = col.hd - Math.abs(lz);
+            if (px <= pz) {
+              lnx = lx >= 0 ? 1 : -1;
+              pen = px + busHalfW;
+            } else {
+              lnz = lz >= 0 ? 1 : -1;
+              pen = pz + busHalfW;
+            }
+          }
+
+          // Transform push normal back to world space
+          const wnx = lnx * cosY + lnz * sinY;
+          const wnz = -lnx * sinY + lnz * cosY;
+          this.pos.x += wnx * (pen + 0.04);
+          this.pos.z += wnz * (pen + 0.04);
+
+          const impact = Math.abs(this.speed);
+          const headDot = this.speed * (fx * wnx + fz * wnz);
+          if (headDot < -0.2) {
+            this.speed = -Math.sign(this.speed || 1) * Math.min(2.8, Math.abs(this.speed) * 0.28 + 0.35);
+          } else {
+            this.speed *= 0.72;
+          }
+          if (impact > maxImpact) {
+            maxImpact = impact;
+            hitLabel = col.label;
+            hitX = col.x + cx * cosY + cz * sinY;
+            hitZ = col.z - cx * sinY + cz * cosY;
+          }
+        }
+      }
+    }
+
+    // 2. Solid bridge parapet rails (prevent driving off Jembatan Siak III / Kampar)
+    if (this.world.isOnBridge(closest.sample.u)) {
+      const railLimit = 9.25 - busHalfW * 0.45;
+      if (Math.abs(closest.lateral) > railLimit) {
+        const sign = Math.sign(closest.lateral);
+        const push = Math.abs(closest.lateral) - railLimit;
+        this.pos.x -= closest.sample.right.x * sign * push;
+        this.pos.z -= closest.sample.right.z * sign * push;
+        if (Math.abs(this.speed) > maxImpact) {
+          maxImpact = Math.abs(this.speed) * 0.7;
+          hitLabel = 'Pembatas Jembatan';
+          hitX = this.pos.x + closest.sample.right.x * sign * busHalfW;
+          hitZ = this.pos.z + closest.sample.right.z * sign * busHalfW;
+        }
+        this.speed *= 0.86;
+      }
+    }
+
+    if (hitLabel && maxImpact > 1.2 && this.hitCooldown <= 0) {
+      this.hitCooldown = 0.95;
+      this.shake = Math.min(0.75, 0.28 + maxImpact * 0.035);
+      this.spawnImpactSparks(hitX, this.pos.y + 1.15, hitZ, 10);
+      const dmg = Math.max(4, Math.min(18, Math.round(maxImpact * 0.95)));
+      busHealth.body = Math.max(10, busHealth.body - dmg);
+      busHealth.engine = Math.max(12, busHealth.engine - Math.round(dmg * 0.45));
+      this.safetyScore = Math.max(0, this.safetyScore - 6);
+      this.audio.playCrash();
+      persistSaveData(this.save);
+      this.onSaveChange({ ...this.save });
+      this.toast(`Menabrak ${hitLabel}! Bodi rusak (${busHealth.body}%)`, 'danger');
+    }
+  }
+
   private updateTraffic(dt: number, fx: number, fz: number): void {
     const L = this.world.roadLength;
     const busFrontX = this.pos.x + fx * this.bus.frontOffsetZ;
@@ -1873,16 +2239,21 @@ export class TrayekEropaEngine {
       if (!c.active) continue;
       c.passCooldown = Math.max(0, c.passCooldown - dt);
       const s = this.world.sampleAt(c.u);
+      const du = (c.length * 0.42) / L;
+      const sF = this.world.sampleAt(c.u + du * c.dir);
+      const sR = this.world.sampleAt(c.u - du * c.dir);
       const yaw = s.yaw + (c.dir < 0 ? Math.PI : 0);
       const cx = Math.sin(yaw);
       const cz = Math.cos(yaw);
       const carX = s.point.x + s.right.x * c.laneOff;
       const carZ = s.point.z + s.right.z * c.laneOff;
       const laneSteerYaw = THREE.MathUtils.clamp((c.targetLane - c.laneOff) * -0.095 * c.dir, -0.22, 0.22);
-      const targetPitch = -Math.atan(s.slope * c.dir);
-      c.smoothPitch = THREE.MathUtils.damp(c.smoothPitch, targetPitch, 9.0, dt);
-      c.group.position.set(carX, s.point.y + 0.03, carZ);
-      c.group.rotation.set(c.smoothPitch, yaw + laneSteerYaw, 0);
+      const targetPitch = -Math.atan2(sF.point.y - sR.point.y, c.length * 0.84);
+      c.smoothPitch = THREE.MathUtils.damp(c.smoothPitch, targetPitch, 10.0, dt);
+      const roadTopY = Math.max(s.point.y, (sF.point.y + sR.point.y) * 0.5) + 0.04;
+      c.group.position.set(carX, roadTopY, carZ);
+      const dmgTilt = c.damageTimer > 0 ? Math.sin(c.damageTimer * 4.2) * 0.025 + 0.055 : 0;
+      c.group.rotation.set(c.smoothPitch, yaw + laneSteerYaw, dmgTilt);
 
       const isAhead = (px: number, pz: number, dist: number, w: number) => {
         const f = (px - carX) * cx + (pz - carZ) * cz;
@@ -1900,53 +2271,148 @@ export class TrayekEropaEngine {
         return l.isRed && m > 3.5 && m < 10.5;
       });
 
-      const targetMax = c.maxSpeed * trafficSpeedScale * weatherSpeedScale;
-      if (busBlocked && !redStop && c.passCooldown <= 0 && Math.abs(this.speed) < targetMax * 0.65 && this.trafficMode !== 'padat') {
-        const clear = !this.cars.some(
-          (o) => o.active && o !== c && o.dir !== c.dir && Math.hypot(o.group.position.x - carX, o.group.position.z - carZ) < 34,
+      c.damageTimer = Math.max(0, c.damageTimer - dt);
+      if (c.damageTimer > 0 && Math.random() < dt * 7.5) {
+        this.spawnPuff(
+          carX + cx * (c.length * 0.34),
+          roadTopY + 1.15,
+          carZ + cz * (c.length * 0.34),
+          (Math.random() - 0.5) * 0.55,
+          1.15 + Math.random() * 0.55,
+          (Math.random() - 0.5) * 0.55,
+          c.damageTimer > 5 ? '#334155' : '#94a3b8',
+          0.95,
+          0.55,
+          2.2,
+          0.42,
         );
+      }
+
+      const targetMax = c.maxSpeed * trafficSpeedScale * weatherSpeedScale * (c.damageTimer > 0 ? 0.0 : 1.0);
+      if (c.damageTimer <= 0 && busBlocked && !redStop && c.passCooldown <= 0 && Math.abs(this.speed) < targetMax * 0.65 && this.trafficMode !== 'padat') {
+        const targetLaneCand = -c.dir * 3.8;
+        const clear = !this.cars.some((o) => {
+          if (!o.active || o === c) return false;
+          const dist = Math.hypot(o.group.position.x - carX, o.group.position.z - carZ);
+          if (o.dir !== c.dir && dist < 42) return true;
+          if (o.dir === c.dir && Math.abs(o.laneOff - targetLaneCand) < 2.6 && dist < 18) return true;
+          return false;
+        });
         if (clear) {
-          c.targetLane = -c.dir * 3.8;
+          c.targetLane = targetLaneCand;
           c.passCooldown = 4.5;
         }
-      } else if (Math.abs(c.laneOff - c.baseLane) > 0.5 && c.passCooldown < 1.5 && !busBlocked) {
-        c.targetLane = c.baseLane;
+      } else if (c.damageTimer <= 0 && Math.abs(c.laneOff - c.baseLane) > 0.5 && c.passCooldown < 1.5 && !busBlocked) {
+        const mergeClear = !this.cars.some(
+          (o) => o.active && o !== c && o.dir === c.dir && Math.abs(o.laneOff - c.baseLane) < 2.4 && Math.hypot(o.group.position.x - carX, o.group.position.z - carZ) < 12.5,
+        );
+        if (mergeClear) c.targetLane = c.baseLane;
       }
 
       c.laneOff = THREE.MathUtils.damp(c.laneOff, c.targetLane, 2.6, dt);
-      const shouldStop = (busBlocked && Math.abs(c.targetLane - c.baseLane) < 1.0) || carBlocked || redStop;
+      const shouldStop = c.damageTimer > 0 || (busBlocked && Math.abs(c.targetLane - c.baseLane) < 1.0) || carBlocked || redStop;
       c.speed = THREE.MathUtils.damp(c.speed, shouldStop ? 0 : targetMax, shouldStop ? 6.5 : 1.4, dt);
       c.u = (((c.u + (c.dir * c.speed * dt) / L) % 1) + 1) % 1;
-      for (const w of c.wheels) w.rotation.x += (c.speed * dt) / 0.35;
+
+      // Strict anti-overlap arc-length separation so same-lane cars NEVER clip or merge
+      for (const o of this.cars) {
+        if (!o.active || o === c || o.dir !== c.dir) continue;
+        if (Math.abs(o.laneOff - c.laneOff) >= 2.25) continue;
+        const fwd = ((((o.u - c.u) * c.dir) % 1) + 1) % 1 * L;
+        const minGap = (c.length + o.length) * 0.54 + 3.4;
+        if (fwd > 0 && fwd < minGap) {
+          c.speed = Math.min(c.speed, o.speed * 0.92);
+          c.u = (((o.u - (c.dir * (minGap + 0.15)) / L) % 1) + 1) % 1;
+        }
+      }
+
+      // GTA-style radius culling: hide distant traffic car meshes cleanly while simulation keeps running
+      const cDx = carX - this.pos.x;
+      const cDz = carZ - this.pos.z;
+      const showCar = cDx * cDx + cDz * cDz <= 275 * 275;
+      if (c.group.visible !== showCar) c.group.visible = showCar;
+
+      for (const w of c.wheels) w.rotation.x += (c.speed * dt) / 0.36;
 
       c.headlights.forEach((h) => (h.material as THREE.MeshBasicMaterial).color.set(this.headlightsActive ? '#fef9c3' : '#94a3b8'));
       c.brakes.forEach((b) => (b.material as THREE.MeshBasicMaterial).color.set(shouldStop ? '#ff2222' : '#450a0a'));
       const laneDiff = c.targetLane - c.laneOff;
       const blinkOn = Math.floor(this.worldTime * 4) % 2 === 0;
-      (c.blinkerL.material as THREE.MeshBasicMaterial).color.set(laneDiff < -0.3 && blinkOn ? '#f59e0b' : '#451a03');
-      (c.blinkerR.material as THREE.MeshBasicMaterial).color.set(laneDiff > 0.3 && blinkOn ? '#f59e0b' : '#451a03');
+      const hazardCar = c.damageTimer > 0;
+      (c.blinkerL.material as THREE.MeshBasicMaterial).color.set((hazardCar || laneDiff < -0.3) && blinkOn ? '#f59e0b' : '#451a03');
+      (c.blinkerR.material as THREE.MeshBasicMaterial).color.set((hazardCar || laneDiff > 0.3) && blinkOn ? '#f59e0b' : '#451a03');
 
-      if (this.mode === 'playing' && this.hitCooldown <= 0) {
-        const hitDist = c.length > 5.5 ? 3.1 : 2.55;
-        const hit = [0, 0.35, 0.7, 1].some(
-          (k) => Math.hypot(this.pos.x + fx * this.bus.frontOffsetZ * k - carX, this.pos.z + fz * this.bus.frontOffsetZ * k - carZ) < hitDist,
-        );
-        if (hit && (Math.abs(this.speed) > 0.8 || c.speed > 1.2)) {
-          this.hitCooldown = 2.6;
-          this.shake = 0.55;
-          this.speed *= -0.25;
+      // HARD solid positional separation between bus (3 circles) and car (2 circles) — never pass through!
+      if (this.mode === 'playing') {
+        const busR = this.bus.spec.width * 0.5;
+        const carR = c.length > 5.5 ? 1.15 : 0.98;
+        const minSep = busR + carR;
+        const carOffsets = [-c.length * 0.28, c.length * 0.28];
+        const busOffsets = [-this.bus.spec.length * 0.22, this.bus.midOffsetZ, this.bus.frontOffsetZ - 0.9];
+        let maxPen = 0;
+        let sepNx = 0;
+        let sepNz = 0;
+        let hitX = carX;
+        let hitZ = carZ;
+
+        for (const bo of busOffsets) {
+          const bx = this.pos.x + fx * bo;
+          const bz = this.pos.z + fz * bo;
+          for (const co of carOffsets) {
+            const ox = carX + cx * co;
+            const oz = carZ + cz * co;
+            const dx = bx - ox;
+            const dz = bz - oz;
+            const d = Math.hypot(dx, dz);
+            if (d < minSep) {
+              const pen = minSep - d;
+              if (pen > maxPen) {
+                maxPen = pen;
+                if (d > 0.001) {
+                  sepNx = dx / d;
+                  sepNz = dz / d;
+                } else {
+                  sepNx = -fx;
+                  sepNz = -fz;
+                }
+                hitX = (bx + ox) * 0.5;
+                hitZ = (bz + oz) * 0.5;
+              }
+            }
+          }
+        }
+
+        if (maxPen > 0) {
+          // Immediately push bus outside vehicle hitbox (zero clipping / zero ghosting!)
+          this.pos.x += sepNx * (maxPen + 0.04);
+          this.pos.z += sepNz * (maxPen + 0.04);
+          const impactSpeed = Math.abs(this.speed) + c.speed * 0.6;
+          const headOnDot = this.speed * (fx * sepNx + fz * sepNz);
+          if (headOnDot < 0) {
+            this.speed = -Math.sign(this.speed || 1) * Math.min(3.5, Math.abs(this.speed) * 0.35 + 0.6);
+          } else {
+            this.speed *= 0.65;
+          }
           c.speed = 0;
-          busHealth.body = Math.max(10, busHealth.body - 16);
-          busHealth.engine = Math.max(15, busHealth.engine - 9);
-          busHealth.brakes = Math.max(20, busHealth.brakes - 6);
-          this.save.money -= 120000;
-          this.save.totalFines += 120000;
-          this.sessionFines += 120000;
-          this.safetyScore = Math.max(0, this.safetyScore - 14);
-          this.audio.playCrash();
-          persistSaveData(this.save);
-          this.onSaveChange({ ...this.save });
-          this.toast(`Tabrakan! Bodi & mesin rusak · Denda ${formatRp(120000)}`, 'danger');
+          c.damageTimer = Math.max(c.damageTimer, 9.5);
+
+          if (this.hitCooldown <= 0 && impactSpeed > 0.7) {
+            this.hitCooldown = 1.1;
+            this.shake = Math.min(0.85, 0.35 + impactSpeed * 0.04);
+            this.spawnImpactSparks(hitX, roadTopY + 1.0, hitZ, 12);
+            const dmgScale = THREE.MathUtils.clamp(impactSpeed / 12, 0.6, 2.0);
+            busHealth.body = Math.max(10, busHealth.body - Math.round(11 * dmgScale));
+            busHealth.engine = Math.max(12, busHealth.engine - Math.round(7 * dmgScale));
+            busHealth.brakes = Math.max(18, busHealth.brakes - Math.round(5 * dmgScale));
+            this.save.money -= 120000;
+            this.save.totalFines += 120000;
+            this.sessionFines += 120000;
+            this.safetyScore = Math.max(0, this.safetyScore - 14);
+            this.audio.playCrash();
+            persistSaveData(this.save);
+            this.onSaveChange({ ...this.save });
+            this.toast(`Tabrakan! Bodi & mesin rusak · Denda ${formatRp(120000)}`, 'danger');
+          }
         }
       }
     }
@@ -1954,17 +2420,45 @@ export class TrayekEropaEngine {
     const walkerCap =
       (this.trafficMode === 'sepi' ? 12 : this.trafficMode === 'padat' ? 32 : 22) *
       (this.weather === 'storm' ? 0.3 : this.weather === 'rain' ? 0.55 : 1);
+    const activeWalkCount = Math.min(this.walkers.length, Math.ceil(walkerCap));
     this.walkers.forEach((w, idx) => {
-      const visible = idx < walkerCap;
-      w.group.visible = visible;
-      if (!visible) return;
-      w.u = (((w.u + (w.dir * 1.25 * dt) / L) % 1) + 1) % 1;
+      if (idx >= activeWalkCount) {
+        w.group.visible = false;
+        return;
+      }
+      let walkStep = 1.25 * dt;
+      // Anti-overlap pedestrian spacing along sidewalk so NPCs never clip through each other
+      for (let j = 0; j < activeWalkCount; j++) {
+        if (j === idx) continue;
+        const o = this.walkers[j];
+        if (Math.sign(o.offset) !== Math.sign(w.offset)) continue;
+        const fwd = ((((o.u - w.u) * w.dir) % 1) + 1) % 1 * L;
+        const latDiff = Math.abs(o.offset - w.offset);
+        if (fwd > 0 && fwd < 2.2 && latDiff < 0.78) {
+          walkStep = 0.0;
+          const sideSign = Math.sign(w.offset);
+          const shifted = Math.abs(w.offset) + (idx % 2 === 0 ? 0.45 : -0.45) * dt;
+          w.offset = sideSign * THREE.MathUtils.clamp(shifted, 8.75, 10.65);
+          break;
+        }
+      }
+      w.u = (((w.u + (w.dir * walkStep) / L) % 1) + 1) % 1;
       const s = this.world.sampleAt(w.u);
-      const stride = this.worldTime * 6.4 + w.phase;
+      const wx = s.point.x + s.right.x * w.offset;
+      const wz = s.point.z + s.right.z * w.offset;
+      const wDx = wx - this.pos.x;
+      const wDz = wz - this.pos.z;
+      // GTA-style NPC radius culling (155 m)
+      const inRange = wDx * wDx + wDz * wDz <= 155 * 155;
+      if (w.group.visible !== inRange) w.group.visible = inRange;
+      if (!inRange) return;
+
+      const stride = this.worldTime * (walkStep > 0.001 ? 6.4 : 0.8) + w.phase;
       const bob = Math.abs(Math.sin(stride)) * 0.048;
-      w.group.position.set(s.point.x + s.right.x * w.offset, s.point.y + bob, s.point.z + s.right.z * w.offset);
+      // Sidewalk surface is at y + 0.14
+      w.group.position.set(wx, s.point.y + 0.14 + bob, wz);
       w.group.rotation.y = s.yaw + (w.dir < 0 ? Math.PI : 0);
-      const swing = Math.sin(stride) * 0.48;
+      const swing = Math.sin(stride) * (walkStep > 0.001 ? 0.48 : 0.06);
       w.legL.rotation.x = swing;
       w.legR.rotation.x = -swing;
       w.armL.rotation.x = -swing * 0.72;
@@ -2000,6 +2494,7 @@ export class TrayekEropaEngine {
     let curFuel = this.save.busFuel[spec.id] ?? spec.fuelCapacity;
 
     this.starterHintCooldown = Math.max(0, this.starterHintCooldown - dt);
+    this.airBrakeHintCooldown = Math.max(0, this.airBrakeHintCooldown - dt);
     if (this.engineStarting) {
       this.starterTimer -= dt;
       if (this.starterTimer <= 0) {
@@ -2019,9 +2514,15 @@ export class TrayekEropaEngine {
       const rawGas = Math.max(kGas, gp.gas);
       if (rawGas > 0.1 && !this.engineOn && !this.engineStarting && this.starterHintCooldown <= 0) {
         this.starterHintCooldown = 2.6;
-        this.toast('Nyalakan mesin dulu — tekan K atau tombol Starter!', 'warning');
+        this.toast('Nyalakan mesin dulu lewat tombol Starter!', 'warning');
+      } else if (rawGas > 0.1 && this.airBrake && this.airBrakeHintCooldown <= 0) {
+        this.airBrakeHintCooldown = 2.4;
+        this.toast('Lepas Rem Angin terlebih dahulu untuk jalan!', 'warning');
       }
+      const inReverse = this.manualGear ? this.gearIndex === -1 : this.autoDriveMode === 'R';
+      const inNeutral = this.manualGear ? this.gearIndex === 0 : this.autoDriveMode === 'N';
       const gas = this.engineOn && !this.doorsOpen && curFuel > 0.2 ? rawGas : 0;
+      const driveGas = this.airBrake || inNeutral ? 0 : gas;
       const brk = Math.max(kBrk, gp.brake);
       const steerInput =
         Math.abs(gp.steer) > 0.05
@@ -2037,9 +2538,15 @@ export class TrayekEropaEngine {
       const fx = Math.sin(this.heading);
       const fz = Math.cos(this.heading);
       const alignDir = fx * closest.sample.tangent.x + fz * closest.sample.tangent.z >= 0 ? 1 : -1;
+      // 2-point axle road sampling keeps bus tires flush on hills, valleys, and bridge ramps
+      const busFrontG = this.world.findClosest(this.pos.x + fx * (this.bus.frontOffsetZ * 0.72), this.pos.z + fz * (this.bus.frontOffsetZ * 0.72));
+      const busRearG = this.world.findClosest(this.pos.x - fx * (spec.length * 0.2), this.pos.z - fz * (spec.length * 0.2));
+      const axleSpan = Math.max(2.0, this.bus.frontOffsetZ * 0.72 + spec.length * 0.2);
+      const targetRoadY = Math.max(closest.sample.point.y, (busFrontG.sample.point.y + busRearG.sample.point.y) * 0.5) + 0.035;
+      const targetPitch = -Math.atan2(busFrontG.sample.point.y - busRearG.sample.point.y, axleSpan);
       this.currentSlope = closest.sample.slope * alignDir;
-      this.pos.y = THREE.MathUtils.damp(this.pos.y, closest.sample.point.y, 12, dt);
-      this.roadPitch = THREE.MathUtils.damp(this.roadPitch, -Math.atan(this.currentSlope), 8, dt);
+      this.pos.y = THREE.MathUtils.damp(this.pos.y, targetRoadY, 14, dt);
+      this.roadPitch = THREE.MathUtils.damp(this.roadPitch, targetPitch, 9, dt);
 
       const enginePowerFactor = (1 + mods.engineLevel * 0.14) * (health.engine < 45 ? 0.68 : 1.0);
       const brakeFactor = health.brakes < 40 ? 0.62 : 1.0;
@@ -2052,24 +2559,28 @@ export class TrayekEropaEngine {
       this.shiftCooldown = Math.max(0, this.shiftCooldown - dt);
 
       let gearMult = 1;
-      if (this.manualGear) {
-        const gearTop = topKmh * GEAR_FRAC[this.gearIndex - 1];
-        const prevTop = this.gearIndex === 1 ? 0 : topKmh * GEAR_FRAC[this.gearIndex - 2];
-        if (kmhAbs > gearTop * 1.02) gearMult = 0.06; // gentle rev limiter
-        else if (this.gearIndex >= 3 && kmhAbs < prevTop * 0.52) gearMult = 0.52; // bogging in high gear
-      } else if (this.shiftCooldown <= 0 && this.speed >= -0.15) {
-        const curTop = topKmh * GEAR_FRAC[this.gearIndex - 1];
-        const prevTop = this.gearIndex === 1 ? 0 : topKmh * GEAR_FRAC[this.gearIndex - 2];
-        const upshiftRatio = gas > 0.75 ? 0.88 : 0.74;
-        const downshiftRatio = gas > 0.82 ? 0.78 : 0.56;
-        if (this.gearIndex < 6 && kmhAbs > curTop * upshiftRatio) {
-          this.gearIndex += 1;
-          this.shiftTimer = spec.fuelType === 'electric' ? 0.06 : 0.32;
-          this.shiftCooldown = 0.78;
-        } else if (this.gearIndex > 1 && kmhAbs < prevTop * downshiftRatio) {
-          this.gearIndex -= 1;
-          this.shiftTimer = spec.fuelType === 'electric' ? 0.04 : 0.24;
-          this.shiftCooldown = 0.72;
+      if (!inReverse && !inNeutral) {
+        const gIdx = Math.max(1, Math.min(6, this.gearIndex));
+        if (this.manualGear) {
+          const gearTop = topKmh * GEAR_FRAC[gIdx - 1];
+          const prevTop = gIdx === 1 ? 0 : topKmh * GEAR_FRAC[gIdx - 2];
+          if (kmhAbs > gearTop * 1.04) gearMult = 0.06; // gentle rev limiter
+          else if (gIdx >= 3 && kmhAbs < prevTop * 0.52) gearMult = 0.55; // bogging in high gear
+        } else if (this.shiftCooldown <= 0 && this.speed >= -0.15) {
+          if (this.gearIndex < 1) this.gearIndex = 1;
+          const curTop = topKmh * GEAR_FRAC[this.gearIndex - 1];
+          const prevTop = this.gearIndex === 1 ? 0 : topKmh * GEAR_FRAC[this.gearIndex - 2];
+          const upshiftRatio = driveGas > 0.75 ? 0.88 : 0.74;
+          const downshiftRatio = driveGas > 0.82 ? 0.78 : 0.56;
+          if (this.gearIndex < 6 && kmhAbs > curTop * upshiftRatio) {
+            this.gearIndex += 1;
+            this.shiftTimer = spec.fuelType === 'electric' ? 0.06 : 0.32;
+            this.shiftCooldown = 0.78;
+          } else if (this.gearIndex > 1 && kmhAbs < prevTop * downshiftRatio) {
+            this.gearIndex -= 1;
+            this.shiftTimer = spec.fuelType === 'electric' ? 0.04 : 0.24;
+            this.shiftCooldown = 0.72;
+          }
         }
       }
 
@@ -2079,15 +2590,21 @@ export class TrayekEropaEngine {
           ? 0.28 + 0.72 * (1 - Math.sin((this.shiftTimer / 0.32) * Math.PI * 0.5))
           : 1.0;
 
-      if (gas > 0.01) {
-        const topRatio = Math.max(0, this.speed) / (spec.topSpeed * (1 + mods.engineLevel * 0.08));
-        // Gentle low-end torque curve for butter-smooth starts
-        const launchEase = THREE.MathUtils.clamp(0.72 + (kmhAbs / 12) * 0.28, 0.72, 1.0);
-        this.speed += spec.accel * enginePowerFactor * gas * gearMult * shiftTorque * launchEase * (1 - topRatio * 0.7) * dt;
+      if (driveGas > 0.01) {
+        if (inReverse) {
+          const revTop = 8.4; // ~30 km/j smooth reverse gear
+          const revRatio = Math.max(0, -this.speed) / revTop;
+          this.speed = Math.max(-revTop, this.speed - spec.accel * 0.88 * enginePowerFactor * driveGas * (1 - revRatio * 0.72) * dt);
+        } else {
+          const topRatio = Math.max(0, this.speed) / (spec.topSpeed * (1 + mods.engineLevel * 0.08));
+          // Gentle low-end torque curve for butter-smooth starts
+          const launchEase = THREE.MathUtils.clamp(0.72 + (kmhAbs / 12) * 0.28, 0.72, 1.0);
+          this.speed += spec.accel * enginePowerFactor * driveGas * gearMult * shiftTorque * launchEase * (1 - topRatio * 0.7) * dt;
+        }
         const load = 1 + Math.max(0, this.currentSlope) * 6.5;
-        curFuel = Math.max(0, curFuel - spec.fuelBurnRate * gas * load * dt * 0.45);
+        curFuel = Math.max(0, curFuel - spec.fuelBurnRate * driveGas * load * dt * 0.45);
         health.tempC = THREE.MathUtils.damp(health.tempC, 92 + this.currentSlope * 90 + (this.rpmRatio > 0.88 ? 18 : 0), 0.25, dt);
-        health.engine = Math.max(10, health.engine - (health.tempC > 105 ? 0.22 : 0.028) * gas * dt);
+        health.engine = Math.max(10, health.engine - (health.tempC > 105 ? 0.22 : 0.028) * driveGas * dt);
       } else {
         health.tempC = THREE.MathUtils.damp(health.tempC, 82, 0.3, dt);
       }
@@ -2098,80 +2615,125 @@ export class TrayekEropaEngine {
         this.save.driverEnergy = Math.max(5, this.save.driverEnergy - (isNight ? 0.42 : 0.22) * dt);
       }
 
-      this.brakeApplied = brk > 0.08;
-      if (this.brakeApplied) {
-        if (this.speed > 0.35) {
+      this.brakeApplied = brk > 0.08 || this.airBrake;
+      if (brk > 0.08) {
+        if (Math.abs(this.speed) > 0.25) {
           if (!this.braking) {
-            this.airPressure = Math.max(0, this.airPressure - 6.5);
+            this.airPressure = Math.max(0, this.airPressure - 5.2);
             this.braking = true;
           }
-          const airFactor = this.airPressure > 24 ? 1.0 : 0.42;
-          const wetGrip = this.weather === 'storm' ? 0.72 : this.weather === 'rain' ? 0.86 : 1.0;
-          this.speed = Math.max(0, this.speed - spec.brakePower * brakeFactor * wetGrip * brk * airFactor * dt);
-          health.brakes = Math.max(12, health.brakes - 0.08 * brk * dt);
-          if (spec.fuelType === 'electric') {
+          const airFactor = this.airPressure > 20 ? 1.0 : 0.48;
+          const wetGrip = this.weather === 'storm' ? 0.74 : this.weather === 'rain' ? 0.88 : 1.0;
+          const softDecel = spec.brakePower * 0.82 * brakeFactor * wetGrip * brk * airFactor * dt;
+          if (Math.abs(this.speed) <= softDecel) this.speed = 0;
+          else this.speed -= Math.sign(this.speed) * softDecel;
+          health.brakes = Math.max(12, health.brakes - 0.06 * brk * dt);
+          if (spec.fuelType === 'electric' && this.speed > 0.3) {
             this.isRegen = true;
             curFuel = Math.min(spec.fuelCapacity, curFuel + 0.9 * brk * dt);
           }
-        } else if (this.engineOn && !this.doorsOpen && !this.braking) {
-          this.speed = Math.max(-4.5, this.speed - 2.4 * brk * dt);
+        } else {
+          this.speed = 0;
         }
       } else {
         if (this.braking) this.audio.playAirHiss(0.09);
         this.braking = false;
       }
 
-      this.airPressure = Math.min(100, this.airPressure + 4.8 * dt);
-      const drag = (0.14 + this.speed * this.speed * 0.0022 + (this.retarder && gas < 0.05 && this.speed > 0.5 ? 1.95 : 0)) * dt;
-      this.speed += -this.currentSlope * 5.6 * dt;
-      if (Math.abs(this.speed) < drag && gas < 0.05) this.speed = 0;
-      else this.speed -= Math.sign(this.speed) * drag;
+      // Dedicated Rem Angin (Air Brake): progressive controlled stop + solid parking hold!
+      if (this.airBrake) {
+        const airDecel = 4.6 * dt;
+        if (Math.abs(this.speed) <= airDecel) {
+          this.speed = 0;
+        } else {
+          this.speed -= Math.sign(this.speed) * airDecel;
+          this.airPressure = Math.max(12, this.airPressure - 2.4 * dt);
+        }
+      } else if (this.engineOn) {
+        this.airPressure = Math.min(100, this.airPressure + 6.5 * dt);
+      } else {
+        this.airPressure = Math.min(100, this.airPressure + 1.8 * dt);
+      }
+
+      const drag = (0.14 + this.speed * this.speed * 0.0022 + (this.retarder && driveGas < 0.05 && this.speed > 0.5 ? 2.1 : 0)) * dt;
+      if (!this.airBrake) {
+        this.speed += -this.currentSlope * 5.6 * dt;
+      }
+      if (Math.abs(this.speed) < drag && driveGas < 0.05) this.speed = 0;
+      else if (!this.airBrake) this.speed -= Math.sign(this.speed) * drag;
 
       if (closest.distSq > 84 && Math.abs(this.speed) > 6) {
         this.speed -= Math.sign(this.speed) * 7.5 * dt;
       }
-      this.speed = Math.min(this.speed, spec.topSpeed * (1 + mods.engineLevel * 0.08));
+      this.speed = THREE.MathUtils.clamp(this.speed, -8.5, spec.topSpeed * (1 + mods.engineLevel * 0.08));
 
-      const maxSteer = 0.6 / (1 + Math.abs(this.speed) * 0.085);
+      const maxSteer = 0.56 / (1 + Math.abs(this.speed) * 0.11);
       this.steerAngle = THREE.MathUtils.damp(this.steerAngle, steerInput * maxSteer, 5.5, dt);
       const yawRate = (this.speed * Math.tan(this.steerAngle)) / spec.wheelbase;
-      this.heading += yawRate * dt;
+      const yawDelta = yawRate * dt;
+      this.heading += yawDelta;
       const nfx = Math.sin(this.heading);
       const nfz = Math.cos(this.heading);
       this.pos.x += nfx * this.speed * dt;
       this.pos.z += nfz * this.speed * dt;
+      this.resolveWorldCollisions(nfx, nfz, health, closest);
       this.save.totalKm += (Math.abs(this.speed) * dt) / 1000;
+
+      // Auto-canceling left & right turn signals after completing a turn
+      if (this.blinker === 'left' || this.blinker === 'right') {
+        const dirSign = this.blinker === 'left' ? 1 : -1; // Left = +steerAngle / +yawDelta
+        if (Math.abs(this.speed) > 1.0 && this.steerAngle * dirSign > 0.13) {
+          this.blinkerArmed = true;
+        }
+        if (this.blinkerArmed) {
+          this.blinkerTurnedAccum += Math.max(0, yawDelta * dirSign);
+          const straightened = Math.abs(this.steerAngle) < 0.065 && this.blinkerTurnedAccum > 0.2;
+          const turnedWideAndEasing = this.blinkerTurnedAccum > 0.38 && Math.abs(this.steerAngle) < 0.12;
+          const counterSteered = this.blinkerTurnedAccum > 0.14 && this.steerAngle * dirSign < -0.16;
+          if (straightened || turnedWideAndEasing || counterSteered) {
+            this.blinker = 'off';
+            this.blinkerArmed = false;
+            this.blinkerTurnedAccum = 0;
+            this.blinkerPhase = false;
+            this.audio.playBlinkerClick(false);
+          }
+        }
+      }
 
       const accel = (this.speed - oldSpeed) / Math.max(0.001, dt);
       const latAccel = this.speed * yawRate;
       this.bodyRoll = THREE.MathUtils.damp(
         this.bodyRoll,
-        THREE.MathUtils.clamp(latAccel * 0.013 * spec.maxRollFactor, -0.095, 0.095) + (this.doorsOpen ? 0.032 : 0),
+        THREE.MathUtils.clamp(latAccel * 0.011 * spec.maxRollFactor, -0.09, 0.09) + (this.doorsOpen ? 0.032 : 0),
         5.0,
         dt,
       );
-      this.bodyPitch = THREE.MathUtils.damp(this.bodyPitch, THREE.MathUtils.clamp(-accel * 0.008, -0.055, 0.055), 5.0, dt);
+      this.bodyPitch = THREE.MathUtils.damp(this.bodyPitch, THREE.MathUtils.clamp(-accel * 0.007, -0.05, 0.05), 5.0, dt);
       this.kneelY = THREE.MathUtils.damp(this.kneelY, this.doorsOpen ? -0.1 : 0, 4.5, dt);
 
-      if ((Math.abs(latAccel) > 4.0 || accel < -5.8) && this.passengers > 0 && this.harshCooldown <= 0) {
+      // Realistic comfort thresholds (never punish smooth turns, normal braking, or Rem Angin!)
+      if (kmhAbs > 18 && !this.airBrake && (Math.abs(latAccel) > 6.8 || accel < -8.6) && this.passengers > 0 && this.harshCooldown <= 0) {
         this.save.money -= 15000;
         this.save.totalFines += 15000;
         this.sessionFines += 15000;
         this.safetyScore = Math.max(0, this.safetyScore - 2);
-        this.harshCooldown = 4.2;
+        this.harshCooldown = 7.5;
         this.audio.playFineAlert();
         this.toast(`Mengemudi terlalu kasar! −${formatRp(15000)}`, 'warning');
       }
 
-      // Physically-linked damped RPM curve matched to active gear ratio (zero modulo snapping!)
-      const gTopKmh = topKmh * GEAR_FRAC[this.gearIndex - 1];
-      const gBaseKmh = this.gearIndex === 1 ? 0 : topKmh * GEAR_FRAC[this.gearIndex - 2] * 0.45;
+      // Physically-linked damped RPM curve matched to active gear ratio (including N & R!)
+      const safeG = Math.max(1, Math.min(6, this.gearIndex));
+      const gTopKmh = topKmh * GEAR_FRAC[safeG - 1];
+      const gBaseKmh = safeG === 1 ? 0 : topKmh * GEAR_FRAC[safeG - 2] * 0.45;
       const gRatio = THREE.MathUtils.clamp((kmhAbs - gBaseKmh) / Math.max(12, gTopKmh - gBaseKmh), 0, 1.08);
       const targetRpm = this.engineOn
-        ? this.speed < -0.15
-          ? THREE.MathUtils.clamp(0.2 + (kmhAbs / 18) * 0.52 + (brk > 0.05 ? 0.08 : 0), 0.16, 0.85)
+        ? inNeutral
+          ? THREE.MathUtils.clamp(0.15 + gas * 0.62, 0.14, 0.85)
+          : inReverse || this.speed < -0.15
+          ? THREE.MathUtils.clamp(0.18 + (kmhAbs / 24) * 0.56 + (gas > 0.05 ? 0.1 : 0), 0.16, 0.86)
           : THREE.MathUtils.clamp(
-              0.16 + gRatio * 0.72 + (gas > 0.05 ? 0.08 : -0.03) - (this.shiftTimer > 0 ? 0.1 : 0),
+              0.16 + gRatio * 0.72 + (driveGas > 0.05 ? 0.08 : -0.03) - (this.shiftTimer > 0 ? 0.1 : 0),
               0.14,
               0.98,
             )
@@ -2262,8 +2824,36 @@ export class TrayekEropaEngine {
       this.engineOn && spec.fuelType === 'diesel'
         ? Math.sin(this.worldTime * 48) * 0.0042 * (Math.abs(this.speed) < 1 ? 1.25 : 0.45)
         : 0;
-    this.bus.body.rotation.set(this.roadPitch + this.bodyPitch, 0, this.bodyRoll);
+    const dmgWobble =
+      health.body < 60 && Math.abs(this.speed) > 2
+        ? Math.sin(this.worldTime * 19) * ((60 - health.body) / 60) * 0.022
+        : 0;
+    this.bus.body.rotation.set(this.roadPitch + this.bodyPitch, 0, this.bodyRoll + dmgWobble);
     this.bus.body.position.y = this.kneelY + idleVib;
+
+    // Visible front radiator steam / smoke when engine is damaged
+    if (health.engine < 60 && (this.engineOn || this.mode === 'playing')) {
+      this.damageSmokeAccum += dt;
+      const dInterval = health.engine < 35 ? 0.085 : 0.16;
+      if (this.damageSmokeAccum >= dInterval) {
+        this.damageSmokeAccum = 0;
+        const hoodX = this.pos.x + fx * (this.bus.frontOffsetZ - 0.35);
+        const hoodZ = this.pos.z + fz * (this.bus.frontOffsetZ - 0.35);
+        this.spawnPuff(
+          hoodX + (Math.random() - 0.5) * 0.9,
+          this.pos.y + 1.45,
+          hoodZ + (Math.random() - 0.5) * 0.9,
+          (Math.random() - 0.5) * 0.7,
+          1.35 + Math.random() * 0.65,
+          (Math.random() - 0.5) * 0.7,
+          health.engine < 35 ? '#1e293b' : '#cbd5e1',
+          1.15,
+          0.62,
+          2.6,
+          health.engine < 35 ? 0.52 : 0.34,
+        );
+      }
+    }
 
     // Pneumatic pop-out sliding doors
     this.doorSlide = THREE.MathUtils.damp(this.doorSlide, this.doorsOpen ? 0.65 : 0, 5.5, dt);
@@ -2373,8 +2963,14 @@ export class TrayekEropaEngine {
       this.bus.wiperR.rotation.z = THREE.MathUtils.damp(this.bus.wiperR.rotation.z, -0.82, 5, dt);
     }
 
-    this.bus.headlightMeshes.forEach((m) => (m.material as THREE.MeshBasicMaterial).color.set(this.headlightsActive ? '#fff8cc' : '#94a3b8'));
-    this.bus.spotLeft.intensity = this.headlightsActive ? 58 : 0;
+    const bodyFlicker = health.body < 55 && Math.sin(this.worldTime * 37) > 0.72;
+    this.bus.headlightMeshes.forEach((m, idx) => {
+      const deadSide = bodyFlicker && idx === 0;
+      (m.material as THREE.MeshBasicMaterial).color.set(
+        this.headlightsActive && !deadSide ? '#fff8cc' : '#475569',
+      );
+    });
+    this.bus.spotLeft.intensity = this.headlightsActive && !bodyFlicker ? 58 : 0;
     this.bus.spotRight.intensity = this.headlightsActive ? 58 : 0;
     this.bus.brakeMeshes.forEach((m) => (m.material as THREE.MeshBasicMaterial).color.set(this.brakeApplied || this.doorsOpen ? '#ff2424' : '#551111'));
     const leftOn = (this.blinker === 'left' || this.blinker === 'hazard') && this.blinkerPhase;
@@ -2383,6 +2979,13 @@ export class TrayekEropaEngine {
     this.bus.rightBlinkers.forEach((m) => (m.material as THREE.MeshBasicMaterial).color.set(rightOn ? '#f59e0b' : '#451a03'));
 
     this.syncTrailerTransform(dt);
+    const closestNav = this.world.findClosest(this.pos.x, this.pos.z);
+    this.updateNavChevrons(closestNav.sample.u, dt);
+    this.streamAccum += dt;
+    if (this.streamAccum >= 0.18) {
+      this.streamAccum = 0;
+      this.world.updateStreaming(this.pos.x, this.pos.z);
+    }
     this.updateEnvironment(dt);
     this.updateTraffic(dt, fx, fz);
 
@@ -2436,40 +3039,58 @@ export class TrayekEropaEngine {
     const shakeX = this.shake > 0 ? (Math.random() - 0.5) * this.shake * 0.45 : 0;
     const shakeY = this.shake > 0 ? (Math.random() - 0.5) * this.shake * 0.35 : 0;
 
+    const camIdleMs = performance.now() - this.camLastDragAt;
+    const isDraggingCam = this.camPointers.size > 0;
+
     if (this.mode === 'title') {
-      this.titleOrbit += dt * 0.16;
-      const dist = spec.type === 'articulated' ? 21 : 16.5;
-      _camGoal.set(midX + Math.sin(this.titleOrbit) * dist, this.pos.y + 5.2, midZ + Math.cos(this.titleOrbit) * dist);
+      if (!isDraggingCam && camIdleMs > 2800) this.titleOrbit += dt * 0.16;
+      const dist = (spec.type === 'articulated' ? 21 : 16.5) * this.camZoom;
+      const h = 5.2 + Math.sin(this.camPitchOffset) * dist * 0.52;
+      _camGoal.set(midX + Math.sin(this.titleOrbit) * dist, this.pos.y + Math.max(1.8, h), midZ + Math.cos(this.titleOrbit) * dist);
       _lookGoal.set(midX, this.pos.y + 1.8, midZ);
-      this.camera.position.lerp(_camGoal, Math.min(1, 3 * dt));
-      _lookCur.lerp(_lookGoal, Math.min(1, 4 * dt));
+      this.camera.position.lerp(_camGoal, Math.min(1, 5 * dt));
+      _lookCur.lerp(_lookGoal, Math.min(1, 6 * dt));
       this.camera.lookAt(_lookCur);
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 54, 3, dt);
       this.camera.updateProjectionMatrix();
     } else if (this.mode === 'garage') {
-      this.garageOrbit += dt * 0.36;
-      const dist = spec.type === 'articulated' ? 20.5 : spec.type === 'doubledecker' ? 16 : 14.5;
-      _camGoal.set(midX + Math.sin(this.garageOrbit) * dist, this.pos.y + 3.8, midZ + Math.cos(this.garageOrbit) * dist);
+      if (!isDraggingCam && camIdleMs > 3200) this.garageOrbit += dt * 0.34;
+      const dist = (spec.type === 'articulated' ? 20.5 : spec.type === 'doubledecker' ? 16 : 14.5) * this.camZoom;
+      const h = 3.8 + Math.sin(this.camPitchOffset) * dist * 0.55;
+      _camGoal.set(midX + Math.sin(this.garageOrbit) * dist, this.pos.y + Math.max(1.6, h), midZ + Math.cos(this.garageOrbit) * dist);
       _lookGoal.set(midX, this.pos.y + 1.75, midZ);
-      this.camera.position.lerp(_camGoal, Math.min(1, 4.5 * dt));
-      _lookCur.lerp(_lookGoal, Math.min(1, 5.5 * dt));
+      this.camera.position.lerp(_camGoal, Math.min(1, 6 * dt));
+      _lookCur.lerp(_lookGoal, Math.min(1, 7 * dt));
       this.camera.lookAt(_lookCur);
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 50, 3, dt);
       this.camera.updateProjectionMatrix();
     } else if (this.cameraView === 0) {
-      const followDist = spec.type === 'articulated' ? 20 : spec.length + 7.5;
-      const followH = spec.type === 'doubledecker' ? 8.2 : 6.4;
-      _camGoal.set(midX - fx * followDist + shakeX, this.pos.y + followH + shakeY, midZ - fz * followDist);
-      _lookGoal.set(midX + fx * 10, this.pos.y + 2.1, midZ + fz * 10);
-      this.camera.position.lerp(_camGoal, Math.min(1, 5.5 * dt));
-      _lookCur.lerp(_lookGoal, Math.min(1, 7.5 * dt));
+      // Gently re-center behind bus only after idling >4.5s while cruising forward
+      if (!isDraggingCam && camIdleMs > 4500 && this.speed > 5.0) {
+        this.camYawOffset = THREE.MathUtils.damp(this.camYawOffset, 0, 1.35, dt);
+        this.camPitchOffset = THREE.MathUtils.damp(this.camPitchOffset, 0, 1.25, dt);
+      }
+      const followDist = (spec.type === 'articulated' ? 20 : spec.length + 7.5) * this.camZoom;
+      const baseH = spec.type === 'doubledecker' ? 8.2 : 6.4;
+      const followH = Math.max(1.9, baseH + Math.sin(this.camPitchOffset) * followDist * 0.65);
+      const totalYaw = this.heading + this.camYawOffset;
+      const cFx = Math.sin(totalYaw);
+      const cFz = Math.cos(totalYaw);
+      _camGoal.set(midX - cFx * followDist + shakeX, this.pos.y + followH + shakeY, midZ - cFz * followDist);
+      _lookGoal.set(midX + fx * 3.5 + cFx * 4.5, this.pos.y + 2.1, midZ + fz * 3.5 + cFz * 4.5);
+      this.camera.position.lerp(_camGoal, Math.min(1, (isDraggingCam ? 12 : 6.5) * dt));
+      _lookCur.lerp(_lookGoal, Math.min(1, (isDraggingCam ? 14 : 8) * dt));
       this.camera.lookAt(_lookCur);
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 62 + Math.min(10, Math.abs(this.speed) * 0.45), 4, dt);
       this.camera.updateProjectionMatrix();
     } else if (this.cameraView === 1) {
       _v1.set(0.62, spec.type === 'doubledecker' ? 2.58 : 2.48, this.bus.frontOffsetZ - 1.72);
       this.bus.body.localToWorld(_v1);
-      _v2.set(0.35, 2.08, this.bus.frontOffsetZ + 12);
+      const lookDist = 14;
+      const lx = Math.sin(this.camYawOffset) * Math.cos(this.camPitchOffset) * lookDist;
+      const ly = Math.sin(this.camPitchOffset) * lookDist;
+      const lz = Math.cos(this.camYawOffset) * Math.cos(this.camPitchOffset) * lookDist;
+      _v2.set(0.58 - lx, (spec.type === 'doubledecker' ? 2.28 : 2.18) + ly, this.bus.frontOffsetZ - 1.72 + lz);
       this.bus.body.localToWorld(_v2);
       this.camera.position.set(_v1.x + shakeX * 0.3, _v1.y + shakeY * 0.3, _v1.z);
       this.camera.lookAt(_v2);
@@ -2491,16 +3112,21 @@ export class TrayekEropaEngine {
       }
       this.mirrorFrame++;
     } else if (this.cameraView === 2) {
-      _v1.set(-5.8, 3.6, this.bus.frontOffsetZ + 4.8);
+      const dist = 7.6 * this.camZoom;
+      const dYaw = this.camYawOffset;
+      const dH = Math.max(1.5, 3.6 + Math.sin(this.camPitchOffset) * dist * 0.6);
+      _v1.set(-5.8 * Math.cos(dYaw) * this.camZoom, dH, this.bus.frontOffsetZ + 4.8 * Math.cos(dYaw) * this.camZoom - Math.sin(dYaw) * dist);
       this.bus.body.localToWorld(_v1);
       _v2.set(-1.1, 1.4, this.bus.frontOffsetZ - 1.8);
       this.bus.body.localToWorld(_v2);
-      this.camera.position.lerp(_v1, Math.min(1, 6 * dt));
+      this.camera.position.lerp(_v1, Math.min(1, (isDraggingCam ? 12 : 6) * dt));
       this.camera.lookAt(_v2);
     } else {
-      this.orbitAngle += dt * 0.32;
-      const dist = spec.type === 'articulated' ? 21 : 16;
-      this.camera.position.set(midX + Math.sin(this.orbitAngle) * dist, this.pos.y + 5.6, midZ + Math.cos(this.orbitAngle) * dist);
+      if (!isDraggingCam && camIdleMs > 3800) this.orbitAngle += dt * 0.3;
+      const dist = (spec.type === 'articulated' ? 21 : 16) * this.camZoom;
+      const h = Math.max(1.8, 5.6 + Math.sin(this.camPitchOffset) * dist * 0.62);
+      _camGoal.set(midX + Math.sin(this.orbitAngle) * dist, this.pos.y + h, midZ + Math.cos(this.orbitAngle) * dist);
+      this.camera.position.lerp(_camGoal, Math.min(1, (isDraggingCam ? 12 : 6) * dt));
       this.camera.lookAt(midX, this.pos.y + 2.0, midZ);
     }
 
@@ -2560,7 +3186,17 @@ export class TrayekEropaEngine {
     const tx = (x: number) => cx + x * scale;
     const tz = (z: number) => cz + z * scale;
 
-    // Road polyline
+    // Branching side streets (jalan kecil) & narrow gang alleys
+    for (const br of this.world.roadBranches) {
+      ctx.strokeStyle = br.kind === 'gang' ? 'rgba(148,163,184,0.45)' : 'rgba(203,213,225,0.68)';
+      ctx.lineWidth = br.kind === 'gang' ? 1.15 : 2.1;
+      ctx.beginPath();
+      ctx.moveTo(tx(br.x1), tz(br.z1));
+      ctx.lineTo(tx(br.x2), tz(br.z2));
+      ctx.stroke();
+    }
+
+    // Main road polyline
     ctx.strokeStyle = this.missionMode === 'akap' ? '#f59e0b' : '#38bdf8';
     ctx.lineWidth = 4;
     ctx.beginPath();
@@ -2570,6 +3206,20 @@ export class TrayekEropaEngine {
       else ctx.lineTo(tx(p.x), tz(p.z));
     }
     ctx.stroke();
+
+    // Iconic Riau monuments & government offices (gold/emerald diamonds)
+    for (const lm of this.world.landmarks) {
+      const lx = tx(lm.x);
+      const lz = tz(lm.z);
+      ctx.fillStyle = lm.color;
+      ctx.beginPath();
+      ctx.moveTo(lx, lz - 3.6);
+      ctx.lineTo(lx + 3.2, lz);
+      ctx.lineTo(lx, lz + 3.6);
+      ctx.lineTo(lx - 3.2, lz);
+      ctx.closePath();
+      ctx.fill();
+    }
 
     // Dashed repair guidance line when bus is damaged!
     const health = this.getBusHealth(this.bus.spec.id);
@@ -2645,6 +3295,7 @@ export class TrayekEropaEngine {
     const poiDist = Math.hypot(mx - poi.stopPos.x, mz - poi.stopPos.z);
     let bearing = Math.atan2(poi.stopPos.x - mx, poi.stopPos.z - mz) - this.heading;
     bearing = Math.atan2(Math.sin(bearing), Math.cos(bearing));
+    this.updateNavigationGuidance(closest.sample.u, closest.distSq > 84, poi, poiDist);
 
     const spbuInfo = this.getNearestSpbu();
     const atSpbu = spbuInfo.dist < 14;
@@ -2656,11 +3307,19 @@ export class TrayekEropaEngine {
     const gearLabel =
       !this.engineOn && kmh < 1
         ? 'OFF'
-        : this.speed < -0.15
+        : this.manualGear
+        ? this.gearIndex === -1
+          ? 'R'
+          : this.gearIndex === 0
+          ? 'N'
+          : `M${this.gearIndex}`
+        : this.autoDriveMode === 'R'
         ? 'R'
-        : kmh < 1 && !this.manualGear
+        : this.autoDriveMode === 'N'
         ? 'N'
-        : `${this.manualGear ? 'M' : 'D'}${this.gearIndex}`;
+        : kmh < 1
+        ? 'D'
+        : `D${Math.max(1, this.gearIndex)}`;
 
     const redLightAhead = this.world.lights.some((l) => l.isRed && Math.hypot(mx - l.worldPos.x, mz - l.worldPos.z) < 28);
 
@@ -2674,8 +3333,11 @@ export class TrayekEropaEngine {
       speedMs: this.speed,
       rpmRatio: this.rpmRatio,
       gearLabel,
+      gearIndex: this.gearIndex,
+      autoDriveMode: this.autoDriveMode,
       manualGear: this.manualGear,
       transmissionType: this.manualGear ? 'manual' : 'automatic',
+      airBrake: this.airBrake,
       airPressure: Math.round(this.airPressure),
       airBar: Math.round((this.airPressure / 100) * 9.5 * 10) / 10,
       fuelPct: Math.round((curFuel / spec.fuelCapacity) * 100),
@@ -2704,6 +3366,7 @@ export class TrayekEropaEngine {
       acLevel: mods.acLevel,
       hornMode: mods.hornMode,
       missionMode: this.missionMode,
+      routeId: this.world.route.id,
       routeTitle: this.world.route.title,
       routeSource: this.world.route.source,
       regionName: poi.region,
@@ -2759,11 +3422,239 @@ export class TrayekEropaEngine {
       engineStarting: this.engineStarting,
       activePoiIndex: this.nextPoiIdx,
       currentStreet: getStreetNameAtU(this.world.route, closest.sample.u),
+      navAction: this.navAction,
+      navInstruction: this.navInstruction,
+      navDistanceM: this.navDistanceM,
+      navTargetStreet: this.navTargetStreet,
+      navVoiceEnabled: this.navVoice.isEnabled(),
     });
+  }
+
+  public toggleNavVoice(): void {
+    this.audio.unlock();
+    this.navVoice.unlock();
+    const enabled = this.navVoice.toggle();
+    if (enabled) {
+      this.audio.playNavChime();
+      this.navVoice.speak('Asisten suara navigasi aktif.', true);
+      this.toast('Asisten suara navigasi: AKTIF', 'success');
+    } else {
+      this.toast('Asisten suara navigasi: NONAKTIF', 'info');
+    }
+    this.emitHud();
+  }
+
+  private buildNavChevrons(): void {
+    const c = document.createElement('canvas');
+    c.width = 128;
+    c.height = 128;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, 128, 128);
+      ctx.shadowColor = '#10b981';
+      ctx.shadowBlur = 18;
+      // Sleek double chevron pointing toward +Y in UV (mapped to forward along road tangent)
+      ctx.fillStyle = '#34d399';
+      ctx.beginPath();
+      ctx.moveTo(64, 18);
+      ctx.lineTo(110, 62);
+      ctx.lineTo(92, 62);
+      ctx.lineTo(64, 34);
+      ctx.lineTo(36, 62);
+      ctx.lineTo(18, 62);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(167, 243, 208, 0.72)';
+      ctx.beginPath();
+      ctx.moveTo(64, 58);
+      ctx.lineTo(100, 92);
+      ctx.lineTo(84, 92);
+      ctx.lineTo(64, 72);
+      ctx.lineTo(44, 92);
+      ctx.lineTo(28, 92);
+      ctx.closePath();
+      ctx.fill();
+    }
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const geo = new THREE.PlaneGeometry(3.4, 3.6);
+    geo.rotateX(-Math.PI / 2);
+    // Point texture tip toward local +Z (so rotation.y = sample.yaw aligns arrow forward)
+    geo.rotateY(Math.PI);
+
+    this.navChevrons = [];
+    for (let i = 0; i < 7; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        map: tex,
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = 3;
+      mesh.visible = false;
+      this.scene.add(mesh);
+      this.navChevrons.push(mesh);
+    }
+  }
+
+  private updateNavChevrons(playerU: number, dt: number): void {
+    if (this.navChevrons.length === 0) return;
+    if (this.mode !== 'playing') {
+      for (const m of this.navChevrons) m.visible = false;
+      return;
+    }
+    this.navAnimPhase += dt * 2.4;
+    const roadLen = Math.max(200, this.world.roadLength);
+    const activePoi = this.world.pois[this.nextPoiIdx];
+    const distToPoiU = ((activePoi.u - playerU) + 1) % 1;
+    const distToPoiM = distToPoiU * roadLen;
+
+    for (let i = 0; i < this.navChevrons.length; i++) {
+      const m = this.navChevrons[i];
+      const offsetM = 11 + i * 10.5;
+      if (offsetM > Math.max(18, distToPoiM - 3)) {
+        m.visible = false;
+        continue;
+      }
+      const u = (playerU + offsetM / roadLen) % 1;
+      const s = this.world.sampleAt(u);
+      // Place chevrons centered along player's forward lane (+right * 2.1m matching right-side drive)
+      m.position.set(
+        s.point.x + s.right.x * 2.0,
+        s.point.y + 0.16,
+        s.point.z + s.right.z * 2.0,
+      );
+      m.rotation.set(0, s.yaw, 0);
+      const wave = Math.sin(this.navAnimPhase - i * 0.75) * 0.5 + 0.5;
+      const fade = 1 - i / (this.navChevrons.length + 0.8);
+      const mat = m.material as THREE.MeshBasicMaterial;
+      mat.opacity = Math.max(0.14, (0.28 + wave * 0.56) * fade);
+      m.visible = true;
+    }
+  }
+
+  private updateNavigationGuidance(
+    playerU: number,
+    offRoad: boolean,
+    poi: PoiNode,
+    poiDist: number,
+  ): void {
+    const roadLen = Math.max(200, this.world.roadLength);
+    const now = performance.now();
+
+    if (offRoad && this.mode === 'playing' && now - this.lastNavOffRoadAt > 14000) {
+      this.lastNavOffRoadAt = now;
+      if (this.navVoice.isEnabled() && now - this.lastNavChimeAt > 3500) {
+        this.audio.playNavChime();
+        this.lastNavChimeAt = now;
+      }
+      this.navVoice.speak('Anda keluar jalur. Ikuti panah hijau untuk kembali ke jalan utama.');
+    }
+
+    // 1. Check approaching target stop / terminal / SPBU / RM
+    const alongDistU = ((poi.u - playerU) + 1) % 1;
+    const alongDistM = alongDistU * roadLen;
+    if (poiDist < 78 || alongDistM < 65) {
+      this.navAction = 'arrive';
+      this.navDistanceM = Math.max(5, Math.round(poiDist / 5) * 5);
+      this.navInstruction = `Di depan: ${poi.name}`;
+      this.navTargetStreet = poi.kind === 'stop' ? 'Siap berhenti & buka pintu' : poi.region;
+
+      const arriveKey = `arrive-${poi.index}`;
+      if (this.mode === 'playing' && poiDist < 72 && this.lastNavVoiceKey !== arriveKey) {
+        this.lastNavVoiceKey = arriveKey;
+        if (this.navVoice.isEnabled()) {
+          this.audio.playNavChime();
+          this.lastNavChimeAt = now;
+        }
+        const verb =
+          poi.kind === 'stop'
+            ? `Di depan, berhenti di ${poi.name} dan buka pintu.`
+            : poi.kind === 'spbu'
+            ? `Di depan, ${poi.name} untuk isi bahan bakar atau perbaikan.`
+            : `Di depan, ${poi.name}.`;
+        this.navVoice.speak(verb);
+      }
+      return;
+    }
+
+    // 2. Scan road spline ahead (20m..155m) to find the strongest upcoming bend/turn
+    const curSample = this.world.sampleAt(playerU);
+    let bestAngle = 0;
+    let bestDistM = 0;
+    let bestStreet = getStreetNameAtU(this.world.route, playerU);
+
+    for (let d = 24; d <= 155; d += 12) {
+      const lookU = (playerU + d / roadLen) % 1;
+      const ahead = this.world.sampleAt(lookU);
+      const diff = Math.atan2(Math.sin(ahead.yaw - curSample.yaw), Math.cos(ahead.yaw - curSample.yaw));
+      if (Math.abs(diff) > Math.abs(bestAngle)) {
+        bestAngle = diff;
+        bestDistM = d;
+        bestStreet = getStreetNameAtU(this.world.route, lookU);
+      }
+      // Also detect cumulative turn compared to mid-look
+      if (Math.abs(bestAngle) > 0.62 && d >= bestDistM + 12) break;
+    }
+
+    const absRad = Math.abs(bestAngle);
+    let action: NavAction = 'straight';
+    let label = 'Lurus terus';
+    let spokenVerb = 'lurus terus';
+    if (absRad >= 0.92) {
+      action = bestAngle > 0 ? 'sharp-left' : 'sharp-right';
+      label = bestAngle > 0 ? 'Tikungan tajam kiri' : 'Tikungan tajam kanan';
+      spokenVerb = bestAngle > 0 ? 'tikungan tajam ke kiri' : 'tikungan tajam ke kanan';
+    } else if (absRad >= 0.42) {
+      action = bestAngle > 0 ? 'left' : 'right';
+      label = bestAngle > 0 ? 'Belok kiri' : 'Belok kanan';
+      spokenVerb = bestAngle > 0 ? 'belok kiri' : 'belok kanan';
+    } else if (absRad >= 0.22) {
+      action = bestAngle > 0 ? 'slight-left' : 'slight-right';
+      label = bestAngle > 0 ? 'Agak ke kiri' : 'Agak ke kanan';
+      spokenVerb = bestAngle > 0 ? 'ambil sedikit ke kiri' : 'ambil sedikit ke kanan';
+    }
+
+    const curStreet = getStreetNameAtU(this.world.route, playerU);
+    const displayDist =
+      action === 'straight'
+        ? Math.max(10, Math.round(poiDist / 10) * 10)
+        : Math.max(10, Math.round(bestDistM / 10) * 10);
+
+    this.navAction = action;
+    this.navInstruction = label;
+    this.navDistanceM = displayDist;
+    this.navTargetStreet = action === 'straight' ? curStreet : bestStreet;
+
+    // 3. Speak concise Indonesian voice prompts at smart distance gates
+    if (this.mode === 'playing' && this.speed > 2.2 && action !== 'straight') {
+      const stage = displayDist <= 42 ? 'near' : displayDist <= 125 ? 'far' : '';
+      if (stage) {
+        const turnKey = `${action}-${stage}-${bestStreet}-${this.nextPoiIdx}`;
+        if (this.lastNavVoiceKey !== turnKey && now - this.lastNavChimeAt > 5200) {
+          this.lastNavVoiceKey = turnKey;
+          this.lastNavChimeAt = now;
+          if (this.navVoice.isEnabled()) {
+            this.audio.playNavChime();
+          }
+          const streetPart =
+            bestStreet && bestStreet !== curStreet ? ` menuju ${bestStreet}` : '';
+          const msg =
+            stage === 'near'
+              ? `Sekarang, ${spokenVerb}${streetPart}.`
+              : `${displayDist} meter lagi, ${spokenVerb}${streetPart}.`;
+          this.navVoice.speak(msg);
+        }
+      }
+    }
   }
 
   public dispose(): void {
     this.disposed = true;
+    this.navVoice.stop();
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
     window.removeEventListener('resize', this.handleResize);
@@ -2772,6 +3663,12 @@ export class TrayekEropaEngine {
     window.removeEventListener('blur', this.handleBlur);
     window.removeEventListener('gamepadconnected', this.handleGamepadConnect);
     window.removeEventListener('gamepaddisconnected', this.handleGamepadDisconnect);
+    this.renderer.domElement.removeEventListener('pointerdown', this.handleCamPointerDown);
+    window.removeEventListener('pointermove', this.handleCamPointerMove);
+    window.removeEventListener('pointerup', this.handleCamPointerUp);
+    window.removeEventListener('pointercancel', this.handleCamPointerUp);
+    this.renderer.domElement.removeEventListener('wheel', this.handleCamWheel);
+    this.renderer.domElement.removeEventListener('contextmenu', this.handleCanvasContextMenu);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.handleContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.handleContextRestored);
     this.audio.dispose();

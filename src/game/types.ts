@@ -87,7 +87,19 @@ export interface StreetSegment {
   name: string;
 }
 
+export interface RouteOptionMeta {
+  id: string;
+  mode: MissionMode;
+  title: string;
+  region: string;
+  kecamatan: string;
+  badge: string;
+  realKm: number;
+  subtitle: string;
+}
+
 export interface RouteData {
+  id: string;
   mode: MissionMode;
   title: string;
   subtitle: string;
@@ -129,6 +141,7 @@ export interface SaveData {
     timePreset: TimePreset;
     weather: WeatherType;
     missionMode: MissionMode;
+    routeId: string;
     steerMode: SteerControlMode;
     manualGearOverride: Record<string, boolean>;
     autoHeadlights: boolean;
@@ -142,8 +155,11 @@ export interface HudSnapshot {
   speedMs: number;
   rpmRatio: number;
   gearLabel: string;
+  gearIndex: number; // -1 = R, 0 = N, 1..6 = forward gears
+  autoDriveMode: 'R' | 'N' | 'D';
   manualGear: boolean;
   transmissionType: TransmissionType;
+  airBrake: boolean;
   airPressure: number; // 0..100%
   airBar: number; // 0..10.0 bar
   fuelPct: number;
@@ -172,6 +188,7 @@ export interface HudSnapshot {
   acLevel: number;
   hornMode: HornMode;
   missionMode: MissionMode;
+  routeId: string;
   routeTitle: string;
   routeSource: 'osrm-live' | 'osrm-offline';
   regionName: string;
@@ -227,7 +244,22 @@ export interface HudSnapshot {
   engineStarting: boolean;
   activePoiIndex: number;
   currentStreet: string;
+  navAction: NavAction;
+  navInstruction: string;
+  navDistanceM: number;
+  navTargetStreet: string;
+  navVoiceEnabled: boolean;
 }
+
+export type NavAction =
+  | 'straight'
+  | 'slight-left'
+  | 'slight-right'
+  | 'left'
+  | 'right'
+  | 'sharp-left'
+  | 'sharp-right'
+  | 'arrive';
 
 export interface GpsMapPoi {
   index: number;
@@ -245,6 +277,7 @@ export interface GpsMapPoi {
 }
 
 export interface GpsMapData {
+  routeId: string;
   routeTitle: string;
   routeSource: 'osrm-live' | 'osrm-offline';
   realKm: number;

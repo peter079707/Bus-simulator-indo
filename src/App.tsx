@@ -62,7 +62,7 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [mapOpen, mode, refreshMapData]);
 
-  const openMode = useCallback((next: GameMode, mission?: MissionMode) => {
+  const openMode = useCallback((next: GameMode, mission?: MissionMode, routeId?: string) => {
     if (next !== 'playing') setMapOpen(false);
     setMode((cur) => {
       if (next === 'garage' && cur !== 'garage') {
@@ -70,7 +70,7 @@ export default function App() {
       }
       return next;
     });
-    if (next === 'playing') engineRef.current?.startPlaying(mission);
+    if (next === 'playing') engineRef.current?.startPlaying(mission, routeId);
     else engineRef.current?.setMode(next);
   }, []);
 
@@ -131,7 +131,7 @@ export default function App() {
         <TitleScreen
           save={save}
           gamepadConnected={!!hud?.gamepadConnected}
-          onStart={(mission) => openMode('playing', mission)}
+          onStart={(mission, routeId) => openMode('playing', mission, routeId)}
           onOpenGarage={() => openMode('garage')}
         />
       )}
@@ -151,6 +151,10 @@ export default function App() {
           onSetHorn={(a) => engineRef.current?.setHorn(a)}
           onToggleManualGear={() => engineRef.current?.toggleManualGear()}
           onShiftGear={(d) => engineRef.current?.shiftGear(d)}
+          onSetGear={(g) => engineRef.current?.setGear(g)}
+          onSetAutoDrive={(m) => engineRef.current?.setAutoDrive(m)}
+          onToggleAirBrake={() => engineRef.current?.toggleAirBrake()}
+          onToggleNavVoice={() => engineRef.current?.toggleNavVoice()}
           onCycleTime={handleCycleTime}
           onCycleWeather={handleCycleWeather}
           onCycleTraffic={handleCycleTraffic}
@@ -180,6 +184,10 @@ export default function App() {
           }}
           onSwitchMission={(mission) => {
             engineRef.current?.switchMissionMode(mission);
+            refreshMapData();
+          }}
+          onSwitchRoute={(routeId) => {
+            engineRef.current?.switchRoute(routeId);
             refreshMapData();
           }}
           onClose={closeMap}
@@ -217,6 +225,9 @@ export default function App() {
           onOpenGarage={() => openMode('garage')}
           onSwitchMission={(mission) => {
             engineRef.current?.switchMissionMode(mission);
+          }}
+          onSwitchRoute={(routeId) => {
+            engineRef.current?.switchRoute(routeId);
           }}
           onSteerMode={(steerMode) => engineRef.current?.setSteerMode(steerMode)}
           onTimePreset={(p) => engineRef.current?.setTimePreset(p)}

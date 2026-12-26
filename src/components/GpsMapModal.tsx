@@ -12,13 +12,14 @@ import {
   Warehouse,
   X,
 } from 'lucide-react';
-import { queryOsrmNearestRoad } from '../game/osrm';
+import { RIAU_ROUTE_LIST, queryOsrmNearestRoad } from '../game/osrm';
 import type { GpsMapData, LocationKind, MissionMode } from '../game/types';
 
 interface GpsMapModalProps {
   data: GpsMapData;
   onSelectPoi: (index: number) => void;
   onSwitchMission: (mode: MissionMode) => void;
+  onSwitchRoute: (routeId: string) => void;
   onClose: () => void;
 }
 
@@ -80,7 +81,7 @@ function findNearestPoiIndex(data: GpsMapData, lat: number, lon: number): number
   return bestIdx;
 }
 
-export function GpsMapModal({ data, onSelectPoi, onSwitchMission, onClose }: GpsMapModalProps) {
+export function GpsMapModal({ data, onSelectPoi, onSwitchMission, onSwitchRoute, onClose }: GpsMapModalProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
@@ -221,7 +222,7 @@ export function GpsMapModal({ data, onSelectPoi, onSwitchMission, onClose }: Gps
       lineCap: 'round',
     }).addTo(layer);
 
-    const fitKey = `${data.missionMode}-${data.routeSource}-${data.geoCoords.length}`;
+    const fitKey = `${data.routeId}-${data.routeSource}-${data.geoCoords.length}`;
     if (lastFitKeyRef.current !== fitKey) {
       lastFitKeyRef.current = fitKey;
       const bounds = L.latLngBounds(latLngs);
@@ -234,7 +235,7 @@ export function GpsMapModal({ data, onSelectPoi, onSwitchMission, onClose }: Gps
         pickMarkerRef.current = null;
       }
     }
-  }, [data.geoCoords, data.missionMode, data.routeSource]);
+  }, [data.geoCoords, data.routeId, data.routeSource]);
 
   // Draw clickable POI pins
   useEffect(() => {
@@ -352,6 +353,27 @@ export function GpsMapModal({ data, onSelectPoi, onSwitchMission, onClose }: Gps
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              value={data.routeId}
+              onChange={(e) => onSwitchRoute(e.target.value)}
+              aria-label="Pilih rute Riau"
+              className="max-w-[235px] cursor-pointer rounded-lg border border-amber-400/50 bg-[#141d2a] px-2.5 py-1.5 text-xs font-medium text-white outline-none hover:border-amber-400"
+            >
+              <optgroup label={`Kota & Kecamatan Pekanbaru (${RIAU_ROUTE_LIST.filter((r) => r.mode === 'kota').length})`}>
+                {RIAU_ROUTE_LIST.filter((r) => r.mode === 'kota').map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.title} ({r.realKm.toFixed(0)} km)
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label={`AKAP Lintas Kabupaten/Kota (${RIAU_ROUTE_LIST.filter((r) => r.mode === 'akap').length})`}>
+                {RIAU_ROUTE_LIST.filter((r) => r.mode === 'akap').map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.region}: {r.title} ({r.realKm.toFixed(0)} km)
+                  </option>
+                ))}
+              </optgroup>
+            </select>
             <button
               onClick={() => onSwitchMission('kota')}
               className={`flex cursor-pointer items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${

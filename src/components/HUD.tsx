@@ -23,6 +23,7 @@ import {
   Pause,
   Power,
   RotateCcw,
+  Smartphone,
   Sun,
   TriangleAlert,
   Tv,
@@ -39,6 +40,7 @@ import {
   type BlinkerState,
   type HudSnapshot,
   type LocationKind,
+  type NavAction,
   type TimePreset,
   type TrafficDensityMode,
   type WeatherType,
@@ -58,6 +60,10 @@ interface HUDProps {
   onSetHorn: (active: boolean) => void;
   onToggleManualGear: () => void;
   onShiftGear: (delta: -1 | 1) => void;
+  onSetGear: (gear: number) => void;
+  onSetAutoDrive: (mode: 'R' | 'N' | 'D') => void;
+  onToggleAirBrake: () => void;
+  onToggleNavVoice: () => void;
   onCycleTime: () => void;
   onCycleWeather: () => void;
   onCycleTraffic: () => void;
@@ -90,6 +96,56 @@ const POI_META: Record<LocationKind, { label: string; colorClass: string; bgClas
 
 const STEER_MAX_DEG = 115;
 
+function NavArrowIcon({ action }: { action: NavAction }) {
+  if (action === 'arrive') {
+    return (
+      <svg viewBox="0 0 36 36" className="h-8 w-8 shrink-0 text-amber-300" fill="none">
+        <path
+          d="M18 4C11.9 4 7 8.9 7 15c0 8 11 17 11 17s11-9 11-17c0-6.1-4.9-11-11-11z"
+          fill="currentColor"
+        />
+        <circle cx="18" cy="15" r="4.5" fill="#0d6b47" />
+      </svg>
+    );
+  }
+  if (action === 'straight') {
+    return (
+      <svg viewBox="0 0 36 36" className="h-8 w-8 shrink-0 text-white" fill="none">
+        <path d="M18 30V9" stroke="currentColor" strokeWidth="4.2" strokeLinecap="round" />
+        <path d="M10 16L18 7L26 16" stroke="currentColor" strokeWidth="4.2" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  const mirror = action === 'right' || action === 'slight-right' || action === 'sharp-right';
+  const isSlight = action === 'slight-left' || action === 'slight-right';
+  const isSharp = action === 'sharp-left' || action === 'sharp-right';
+  return (
+    <svg
+      viewBox="0 0 36 36"
+      className="h-8 w-8 shrink-0 text-white"
+      style={mirror ? { transform: 'scaleX(-1)' } : undefined}
+      fill="none"
+    >
+      {isSlight ? (
+        <>
+          <path d="M22 30V21C22 18 20.5 16 17.5 13L12 8" stroke="currentColor" strokeWidth="4" strokeLinecap="round" />
+          <path d="M19 8H11V16" stroke="currentColor" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+        </>
+      ) : isSharp ? (
+        <>
+          <path d="M23 30V14C23 10.5 20.5 8 17 8C13.5 8 11 10.5 11 14V21" stroke="currentColor" strokeWidth="4" strokeLinecap="round" />
+          <path d="M6 17L11 23L16 17" stroke="currentColor" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+        </>
+      ) : (
+        <>
+          <path d="M24 30V18C24 14.7 21.3 12 18 12H8" stroke="currentColor" strokeWidth="4.2" strokeLinecap="round" />
+          <path d="M14 6L7 12L14 18" stroke="currentColor" strokeWidth="4.2" strokeLinecap="round" strokeLinejoin="round" />
+        </>
+      )}
+    </svg>
+  );
+}
+
 export function HUD({
   hud,
   muted,
@@ -103,6 +159,10 @@ export function HUD({
   onSetHorn,
   onToggleManualGear,
   onShiftGear,
+  onSetGear,
+  onSetAutoDrive,
+  onToggleAirBrake,
+  onToggleNavVoice,
   onCycleTime,
   onCycleWeather,
   onCycleTraffic,
@@ -121,14 +181,40 @@ export function HUD({
 }: HUDProps) {
   const mapRef = useRef<HTMLCanvasElement | null>(null);
   const wheelRef = useRef<HTMLDivElement | null>(null);
-  const wheelDragRef = useRef<{ active: boolean; lastAngle: number; deg: number }>({
+  const wheelDragRef = useRef<{ active: boolean; pointerId: number | null; lastAngle: number; deg: number }>({
     active: false,
+    pointerId: null,
     lastAngle: 0,
     deg: 0,
   });
+  const activePointersRef = useRef<Record<'left' | 'right' | 'gas' | 'brake', Set<number>>>({
+    left: new Set<number>(),
+    right: new Set<number>(),
+    gas: new Set<number>(),
+    brake: new Set<number>(),
+  });
 
-  const [dockOpen, setDockOpen] = useState(true);
-  const [isCoarse, setIsCoarse] = useState(false);
+  const [isCoarse, setIsCoarse] = useState(() =>
+    typeof window !== 'undefined'
+      ? window.matchMedia('(pointer: coarse)').matches ||
+        navigator.maxTouchPoints > 0 ||
+        window.innerWidth < 960
+      : false,
+  );
+  const [isShortScreen, setIsShortScreen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerHeight < 520 : false,
+  );
+  const [touchOverride, setTouchOverride] = useState<'auto' | 'on' | 'off'>('auto');
+  const [dockOpen, setDockOpen] = useState(() =>
+    typeof window !== 'undefined'
+      ? !(
+          window.matchMedia('(pointer: coarse)').matches ||
+          navigator.maxTouchPoints > 0 ||
+          window.innerWidth < 960 ||
+          window.innerHeight < 520
+        )
+      : true,
+  );
   const [wheelDeg, setWheelDeg] = useState(0);
   const [draggingWheel, setDraggingWheel] = useState(false);
 
@@ -139,26 +225,95 @@ export function HUD({
 
   useEffect(() => {
     const check = () => {
-      setIsCoarse(window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 860);
+      const coarse =
+        window.matchMedia('(pointer: coarse)').matches ||
+        navigator.maxTouchPoints > 0 ||
+        window.innerWidth < 960;
+      setIsCoarse(coarse);
+      setIsShortScreen(window.innerHeight < 520);
     };
     check();
     window.addEventListener('resize', check);
-    return () => window.removeEventListener('resize', check);
+    window.addEventListener('orientationchange', check);
+    return () => {
+      window.removeEventListener('resize', check);
+      window.removeEventListener('orientationchange', check);
+    };
   }, []);
+
+  // Ensure pedals/wheel never stay stuck after app switch, notification shade, or unmount on Android
+  useEffect(() => {
+    const releaseAllTouch = () => {
+      (['left', 'right', 'gas', 'brake'] as const).forEach((key) => {
+        if (activePointersRef.current[key].size > 0) {
+          activePointersRef.current[key].clear();
+          onTouchControl(key, false);
+        }
+      });
+      wheelDragRef.current = { active: false, pointerId: null, lastAngle: 0, deg: 0 };
+      setWheelDeg(0);
+      setDraggingWheel(false);
+      onWheelSteer(0);
+    };
+    const onVisibility = () => {
+      if (document.hidden) releaseAllTouch();
+    };
+    window.addEventListener('blur', releaseAllTouch);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('blur', releaseAllTouch);
+      document.removeEventListener('visibilitychange', onVisibility);
+      releaseAllTouch();
+    };
+  }, [onTouchControl, onWheelSteer]);
 
   // Reset wheel angle cleanly when switching away from wheel mode
   useEffect(() => {
     if (hud.steerMode !== 'wheel') {
-      wheelDragRef.current.active = false;
-      wheelDragRef.current.deg = 0;
+      wheelDragRef.current = { active: false, pointerId: null, lastAngle: 0, deg: 0 };
       setWheelDeg(0);
       setDraggingWheel(false);
       onWheelSteer(0);
     }
   }, [hud.steerMode, onWheelSteer]);
 
+  const makeTouchHandlers = (control: 'left' | 'right' | 'gas' | 'brake') => {
+    const release = (e: React.PointerEvent<HTMLElement>) => {
+      const set = activePointersRef.current[control];
+      if (!set.has(e.pointerId)) return;
+      set.delete(e.pointerId);
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore already released capture
+      }
+      if (set.size === 0) onTouchControl(control, false);
+    };
+    return {
+      onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+        e.preventDefault();
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore unsupported capture edge case
+        }
+        const set = activePointersRef.current[control];
+        const wasEmpty = set.size === 0;
+        set.add(e.pointerId);
+        if (wasEmpty) onTouchControl(control, true);
+      },
+      onPointerUp: release,
+      onPointerCancel: release,
+      onLostPointerCapture: release,
+      onContextMenu: (e: React.MouseEvent<HTMLElement>) => e.preventDefault(),
+    };
+  };
+
   const handleWheelPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (wheelDragRef.current.active && wheelDragRef.current.pointerId !== e.pointerId) return;
     const el = wheelRef.current;
     if (!el) return;
     try {
@@ -170,12 +325,23 @@ export function HUD({
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
     const angle = Math.atan2(e.clientY - cy, e.clientX - cx);
-    wheelDragRef.current = { active: true, lastAngle: angle, deg: wheelDragRef.current.deg };
+    wheelDragRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      lastAngle: angle,
+      deg: wheelDragRef.current.deg,
+    };
     setDraggingWheel(true);
   };
 
   const handleWheelPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!wheelDragRef.current.active || !wheelRef.current) return;
+    if (
+      !wheelDragRef.current.active ||
+      wheelDragRef.current.pointerId !== e.pointerId ||
+      !wheelRef.current
+    ) {
+      return;
+    }
     const rect = wheelRef.current.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
@@ -197,6 +363,7 @@ export function HUD({
   };
 
   const handleWheelPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (wheelDragRef.current.pointerId !== e.pointerId) return;
     try {
       if (wheelRef.current && wheelRef.current.hasPointerCapture(e.pointerId)) {
         wheelRef.current.releasePointerCapture(e.pointerId);
@@ -204,8 +371,7 @@ export function HUD({
     } catch {
       // Ignore already released pointer
     }
-    wheelDragRef.current.active = false;
-    wheelDragRef.current.deg = 0;
+    wheelDragRef.current = { active: false, pointerId: null, lastAngle: 0, deg: 0 };
     setWheelDeg(0);
     setDraggingWheel(false);
     onWheelSteer(0);
@@ -265,20 +431,32 @@ export function HUD({
     night: 'Malam',
   };
 
-  const showTouchCluster = isCoarse || hud.steerMode === 'wheel';
-  const showPedals = isCoarse || hud.steerMode === 'wheel';
+  const showTouchCluster =
+    touchOverride === 'on' ? true : touchOverride === 'off' ? false : isCoarse || hud.steerMode === 'wheel';
+  const showPedals = showTouchCluster;
   const hornLabel = hud.hornMode === 'telolet' ? 'Telolet' : 'Klakson';
+  const toggleTouchControls = () => {
+    setTouchOverride((cur) => {
+      if (cur === 'auto') return showTouchCluster ? 'off' : 'on';
+      return cur === 'on' ? 'off' : 'on';
+    });
+  };
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-10 flex flex-col justify-between p-2.5 sm:p-3.5">
+    <div className="hud-safe-inset pointer-events-none fixed inset-0 z-10 flex flex-col justify-between">
       {/* TOP ROW: Route Info (left) + Contextual Alerts & Service Panels (center) + Mini-Map & Utilities (right) */}
       <div className="flex items-start justify-between gap-2">
         {/* Route & Economy strip */}
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center gap-3 rounded-xl border border-white/15 bg-[#0b1118]/92 px-3 py-2 shadow-xl">
-            <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${poiMeta.bgClass}`}>
+        <div className="flex flex-col gap-1">
+          <button
+            type="button"
+            onClick={onOpenMap}
+            title="Ketuk untuk buka Peta GPS Riau"
+            className="pointer-events-auto flex cursor-pointer items-center gap-2.5 rounded-xl border border-white/15 bg-[#0b1118]/92 px-2.5 py-1.5 text-left shadow-xl transition-colors hover:border-amber-400/50 sm:gap-3 sm:px-3 sm:py-2"
+          >
+            <div className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg sm:h-9 sm:w-9 ${poiMeta.bgClass}`}>
               <Navigation
-                size={20}
+                size={18}
                 style={{ transform: `rotate(${bearingDeg}deg)` }}
                 className="transition-transform duration-100"
               />
@@ -301,7 +479,7 @@ export function HUD({
                 </span>
               </div>
             </div>
-          </div>
+          </button>
 
           {/* Compact secondary telemetry strip */}
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-white/10 bg-[#0b1118]/88 px-3 py-1.5 text-xs font-mono-num text-slate-200">
@@ -343,8 +521,49 @@ export function HUD({
           </div>
         </div>
 
-        {/* Center Contextual Alerts, Starter Prompt, Damage Guidance & Facility Action Panels */}
+        {/* Center: Google Maps Turn-by-Turn Navigation Banner + Contextual Alerts */}
         <div className="flex flex-col items-center gap-1.5">
+          {/* Maps-style Turn-by-Turn Arrow + Voice Assistant */}
+          <div
+            className={`pointer-events-auto flex items-center gap-2.5 rounded-xl border px-3 py-1.5 shadow-2xl sm:gap-3 sm:px-3.5 sm:py-2 ${
+              hud.navAction === 'arrive'
+                ? 'border-amber-300/60 bg-[#0d5c40]'
+                : 'border-emerald-300/45 bg-[#0d6b47]'
+            }`}
+          >
+            <NavArrowIcon action={hud.navAction} />
+            <div className="flex min-w-[92px] max-w-[185px] flex-col leading-tight sm:max-w-[230px]">
+              <div className="flex items-baseline gap-1.5">
+                <span className="font-mono-num text-base font-extrabold text-white sm:text-lg">
+                  {hud.navDistanceM} m
+                </span>
+                <span className="truncate text-xs font-bold text-emerald-50 sm:text-[13px]">
+                  {hud.navInstruction}
+                </span>
+              </div>
+              <span className="truncate text-[10px] font-medium text-emerald-100/90 sm:text-[11px]">
+                {hud.navTargetStreet || hud.currentStreet}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleNavVoice}
+              title={
+                hud.navVoiceEnabled
+                  ? 'Matikan Asisten Suara Navigasi'
+                  : 'Aktifkan Asisten Suara Navigasi'
+              }
+              className={`ml-0.5 flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border transition-colors ${
+                hud.navVoiceEnabled
+                  ? 'border-emerald-200/60 bg-white/20 text-white hover:bg-white/30'
+                  : 'border-white/15 bg-black/25 text-emerald-200/60 hover:bg-black/40'
+              }`}
+              aria-label="Asisten Suara Navigasi"
+            >
+              {hud.navVoiceEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
+            </button>
+          </div>
+
           {!hud.engineOn && (
             <button
               onClick={onToggleStarter}
@@ -354,7 +573,9 @@ export function HUD({
               <span>
                 {hud.engineStarting
                   ? 'Menstarter mesin...'
-                  : 'Mesin mati · Klik Starter atau tekan K'}
+                  : isCoarse
+                  ? 'Mesin mati · Ketuk Starter'
+                  : 'Mesin mati · Ketuk Starter atau tekan K'}
               </span>
             </button>
           )}
@@ -385,9 +606,18 @@ export function HUD({
           )}
 
           {hud.atStop && !hud.doorsOpen && (
-            <div className="rounded-lg border border-amber-400/50 bg-[#0b1118]/92 px-3.5 py-1.5 text-xs font-semibold text-amber-300">
-              Di {hud.poiName} · Tekan Spasi untuk buka pintu
-            </div>
+            <button
+              type="button"
+              onClick={onToggleDoors}
+              className="pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-lg border border-amber-400/70 bg-[#0b1118]/94 px-3.5 py-2 text-xs font-semibold text-amber-300 shadow-xl hover:bg-amber-500/20"
+            >
+              <DoorOpen size={15} />
+              <span>
+                {isCoarse
+                  ? `Di ${hud.poiName} · Ketuk Buka Pintu`
+                  : `Di ${hud.poiName} · Ketuk / Spasi Buka Pintu`}
+              </span>
+            </button>
           )}
 
           {hud.atStop && hud.doorsOpen && hud.boardingProgress < 1 && (
@@ -537,8 +767,19 @@ export function HUD({
               {muted ? <VolumeX size={15} className="text-red-300" /> : <Volume2 size={15} />}
             </button>
             <button
+              onClick={toggleTouchControls}
+              title={showTouchCluster ? 'Sembunyikan Kontrol Layar Sentuh' : 'Tampilkan Kontrol Layar Sentuh (HP / Tablet)'}
+              className={`cursor-pointer rounded-lg p-1.5 transition-colors ${
+                showTouchCluster
+                  ? 'bg-amber-500/20 text-amber-300 hover:bg-amber-500/30'
+                  : 'text-slate-300 hover:bg-white/10'
+              }`}
+            >
+              <Smartphone size={15} />
+            </button>
+            <button
               onClick={onOpenPause}
-              title="Jeda & Pengaturan (Esc)"
+              title="Jeda & Pengaturan"
               className="cursor-pointer rounded-lg p-1.5 text-slate-200 hover:bg-white/10"
             >
               <Pause size={15} />
@@ -546,12 +787,13 @@ export function HUD({
           </div>
 
           {/* Clickable Radar Mini-Map Canvas + Legend */}
-          <button
-            type="button"
-            onClick={onOpenMap}
-            title="Klik untuk buka Peta GPS & pilih tujuan (P)"
-            className="pointer-events-auto hidden cursor-pointer overflow-hidden rounded-xl border border-white/15 bg-[#0b1118]/92 text-left shadow-2xl transition-colors hover:border-amber-400/60 sm:block"
-          >
+          {!isShortScreen && (
+            <button
+              type="button"
+              onClick={onOpenMap}
+              title="Ketuk untuk buka Peta GPS & pilih tujuan"
+              className="pointer-events-auto hidden cursor-pointer overflow-hidden rounded-xl border border-white/15 bg-[#0b1118]/92 text-left shadow-2xl transition-colors hover:border-amber-400/60 sm:block"
+            >
             <canvas ref={mapRef} width={156} height={156} className="block h-[142px] w-[142px]" />
             <div className="flex items-center justify-between border-t border-white/10 px-2 py-1 text-[9px] text-slate-300">
               <span className="flex items-center gap-1">
@@ -575,7 +817,8 @@ export function HUD({
               <span>{hud.elevationM}m</span>
               <span className="text-sky-300">Buka Peta</span>
             </div>
-          </button>
+            </button>
+          )}
         </div>
       </div>
 
@@ -601,11 +844,82 @@ export function HUD({
           </div>
         )}
 
-        {/* On-Screen Steering (Setir Putar or Arrow Buttons) + Pedals */}
-        {showTouchCluster && (
-          <div className="pointer-events-none flex items-end justify-between gap-2 pb-1">
-            {/* Left side: Interactive Wheel or Arrow buttons */}
-            <div className="pointer-events-auto">
+        {/* Bottom layout switches seamlessly between Dual-Thumb Touch (HP/Tablet Android) and Desktop PC */}
+        {showTouchCluster ? (
+          <div className="pointer-events-none flex items-end justify-between gap-2">
+            {/* LEFT THUMB ZONE: Quick Sein/Pintu/Klakson + Steering Wheel or Arrow Pads */}
+            <div className="pointer-events-auto flex flex-col items-start gap-1.5">
+              <div className="flex items-center gap-1 rounded-xl border border-white/15 bg-[#0b1118]/90 p-1 shadow-xl">
+                <button
+                  type="button"
+                  onClick={() => onSetBlinker('left')}
+                  title="Sein Kiri"
+                  className={`cursor-pointer rounded-lg p-2 ${
+                    hud.blinker === 'left'
+                      ? 'bg-amber-500/30 text-amber-300'
+                      : 'text-slate-300 active:bg-white/15'
+                  }`}
+                >
+                  <ArrowLeft size={16} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSetBlinker('hazard')}
+                  title="Hazard"
+                  className={`cursor-pointer rounded-lg p-2 ${
+                    hud.blinker === 'hazard'
+                      ? 'bg-amber-500/30 text-amber-300'
+                      : 'text-slate-300 active:bg-white/15'
+                  }`}
+                >
+                  <TriangleAlert size={16} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSetBlinker('right')}
+                  title="Sein Kanan"
+                  className={`cursor-pointer rounded-lg p-2 ${
+                    hud.blinker === 'right'
+                      ? 'bg-amber-500/30 text-amber-300'
+                      : 'text-slate-300 active:bg-white/15'
+                  }`}
+                >
+                  <ArrowRight size={16} />
+                </button>
+                <div className="mx-0.5 h-5 w-px bg-white/15" />
+                <button
+                  type="button"
+                  onClick={onToggleDoors}
+                  title="Buka/Tutup Pintu"
+                  className={`flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-semibold ${
+                    hud.doorsOpen
+                      ? 'bg-amber-500/30 text-amber-200'
+                      : 'text-slate-200 active:bg-white/15'
+                  }`}
+                >
+                  {hud.doorsOpen ? <DoorOpen size={16} /> : <DoorClosed size={16} />}
+                </button>
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    onSetHorn(true);
+                  }}
+                  onPointerUp={() => onSetHorn(false)}
+                  onPointerCancel={() => onSetHorn(false)}
+                  onPointerLeave={() => onSetHorn(false)}
+                  onContextMenu={(e) => e.preventDefault()}
+                  title={hornLabel}
+                  className={`touch-none select-none cursor-pointer rounded-lg px-2 py-1.5 text-[10px] font-bold ${
+                    hud.hornActive
+                      ? 'bg-amber-500/35 text-amber-100'
+                      : 'bg-white/[0.06] text-slate-200 active:bg-amber-500/25'
+                  }`}
+                >
+                  {hornLabel === 'Telolet' ? 'TLT' : 'KLK'}
+                </button>
+              </div>
+
               {hud.steerMode === 'wheel' ? (
                 <div
                   ref={wheelRef}
@@ -613,108 +927,278 @@ export function HUD({
                   onPointerMove={handleWheelPointerMove}
                   onPointerUp={handleWheelPointerUp}
                   onPointerCancel={handleWheelPointerUp}
-                  className="relative flex h-28 w-28 touch-none select-none items-center justify-center rounded-full border border-white/15 bg-[#0b1118]/88 shadow-2xl sm:h-32 sm:w-32"
+                  onLostPointerCapture={handleWheelPointerUp}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className="relative flex h-28 w-28 touch-none select-none items-center justify-center rounded-full border-2 border-white/20 bg-[#0b1118]/90 shadow-2xl sm:h-36 sm:w-36"
                   title="Putar setir kiri / kanan"
                 >
                   <svg
                     viewBox="0 0 120 120"
-                    className="h-24 w-24 sm:h-28 sm:w-28"
+                    className="h-24 w-24 sm:h-32 sm:w-32"
                     style={{
                       transform: `rotate(${displayedWheelDeg}deg)`,
                       transition: draggingWheel ? 'none' : 'transform 140ms ease-out',
                     }}
                   >
-                    {/* Outer rim */}
                     <circle cx="60" cy="60" r="48" fill="none" stroke="#1e293b" strokeWidth="12" />
                     <circle cx="60" cy="60" r="48" fill="none" stroke="#64748b" strokeWidth="1.5" opacity="0.6" />
-                    {/* Top center marker */}
                     <rect x="56" y="6" width="8" height="12" rx="2" fill="#f59e0b" />
-                    {/* Spokes */}
                     <path d="M16 58 L46 60 L16 64 Z" fill="#334155" />
                     <path d="M104 58 L74 60 L104 64 Z" fill="#334155" />
                     <path d="M54 74 L60 106 L66 74 Z" fill="#334155" />
-                    {/* Grip highlights */}
                     <path d="M22 30 A48 48 0 0 1 36 18" fill="none" stroke="#94a3b8" strokeWidth="2.5" strokeLinecap="round" opacity="0.35" />
                     <path d="M84 18 A48 48 0 0 1 98 30" fill="none" stroke="#94a3b8" strokeWidth="2.5" strokeLinecap="round" opacity="0.35" />
-                    {/* Center horn pad */}
                     <circle cx="60" cy="60" r="18" fill="#0f172a" stroke="#475569" strokeWidth="2" />
                     <circle cx="60" cy="60" r="7" fill="#f59e0b" opacity="0.85" />
                   </svg>
-                  <span className="pointer-events-none absolute -top-5 rounded bg-[#0b1118]/90 px-1.5 py-0.5 text-[9px] font-medium text-slate-300">
-                    Setir Putar
-                  </span>
                 </div>
               ) : (
                 <div className="flex gap-2">
                   <button
-                    onPointerDown={(e) => {
-                      e.preventDefault();
-                      onTouchControl('left', true);
-                    }}
-                    onPointerUp={() => onTouchControl('left', false)}
-                    onPointerCancel={() => onTouchControl('left', false)}
-                    onPointerLeave={() => onTouchControl('left', false)}
-                    className="flex h-14 w-16 items-center justify-center rounded-xl border border-white/25 bg-[#0b1118]/88 text-white active:bg-amber-500/40"
+                    type="button"
+                    {...makeTouchHandlers('left')}
+                    className="flex h-16 w-[4.5rem] touch-none select-none items-center justify-center rounded-2xl border-2 border-white/25 bg-[#0b1118]/90 text-white shadow-2xl active:scale-95 active:border-amber-400 active:bg-amber-500/35 sm:h-20 sm:w-24"
                     aria-label="Belok Kiri"
                   >
-                    <ArrowLeft size={24} />
+                    <ArrowLeft size={30} />
                   </button>
                   <button
-                    onPointerDown={(e) => {
-                      e.preventDefault();
-                      onTouchControl('right', true);
-                    }}
-                    onPointerUp={() => onTouchControl('right', false)}
-                    onPointerCancel={() => onTouchControl('right', false)}
-                    onPointerLeave={() => onTouchControl('right', false)}
-                    className="flex h-14 w-16 items-center justify-center rounded-xl border border-white/25 bg-[#0b1118]/88 text-white active:bg-amber-500/40"
+                    type="button"
+                    {...makeTouchHandlers('right')}
+                    className="flex h-16 w-[4.5rem] touch-none select-none items-center justify-center rounded-2xl border-2 border-white/25 bg-[#0b1118]/90 text-white shadow-2xl active:scale-95 active:border-amber-400 active:bg-amber-500/35 sm:h-20 sm:w-24"
                     aria-label="Belok Kanan"
                   >
-                    <ArrowRight size={24} />
+                    <ArrowRight size={30} />
                   </button>
                 </div>
               )}
             </div>
 
-            {/* Right side: Pedals */}
-            {showPedals && (
-              <div className="pointer-events-auto flex gap-2">
+            {/* CENTER ZONE: Compact live telemetry + collapsible Bus Console */}
+            <div className="pointer-events-auto flex min-w-0 flex-1 flex-col items-center gap-1.5">
+              {dockOpen && (
+                <div className="hud-scroll flex max-w-full flex-wrap items-center justify-center gap-1.5 overflow-x-auto rounded-xl border border-white/15 bg-[#0b1118]/94 px-2 py-1.5 shadow-2xl">
+                  <button
+                    type="button"
+                    onClick={onToggleStarter}
+                    className={`flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold ${
+                      hud.engineOn
+                        ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-300'
+                        : hud.engineStarting
+                        ? 'border-amber-400 bg-amber-500/25 text-amber-200'
+                        : 'border-red-400/60 bg-red-500/20 text-red-200'
+                    }`}
+                  >
+                    <Power size={13} />
+                    <span>{hud.engineOn ? 'ON' : hud.engineStarting ? '...' : 'Start'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onToggleSteerMode}
+                    className={`flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold ${
+                      hud.steerMode === 'wheel'
+                        ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                        : 'border-white/10 bg-white/[0.04] text-slate-200'
+                    }`}
+                  >
+                    <Disc size={13} />
+                    <span>{hud.steerMode === 'wheel' ? 'Setir' : 'Panah'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onToggleWipers}
+                    className={`flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium ${
+                      hud.wipers
+                        ? 'border-sky-400 bg-sky-500/20 text-sky-300'
+                        : 'border-white/10 bg-white/[0.04] text-slate-200'
+                    }`}
+                  >
+                    <CloudRain size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onToggleHeadlights}
+                    className={`flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-medium ${
+                      hud.headlights
+                        ? 'border-sky-400 bg-sky-500/20 text-sky-300'
+                        : 'border-white/10 bg-white/[0.04] text-slate-200'
+                    }`}
+                  >
+                    <Lightbulb size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onToggleRetarder}
+                    className={`flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold ${
+                      hud.retarder
+                        ? 'border-amber-400 bg-amber-500/25 text-amber-300'
+                        : 'border-white/10 bg-white/[0.04] text-slate-200'
+                    }`}
+                  >
+                    <Wind size={13} />
+                    <span>RET</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onCycleCamera}
+                    className="flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1.5 text-[11px] font-medium text-slate-200"
+                  >
+                    <Camera size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onResetRoad}
+                    title="Kembalikan ke Jalur"
+                    className="cursor-pointer rounded-lg border border-white/10 bg-white/[0.04] p-1.5 text-slate-300"
+                  >
+                    <RotateCcw size={13} />
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                <div className="flex items-center gap-2 rounded-xl border border-white/15 bg-[#0b1118]/92 px-2.5 py-1.5 shadow-xl">
+                  <span className="font-mono-num text-lg font-bold leading-none text-white sm:text-xl">
+                    {hud.speedKmh}
+                  </span>
+                  <span className="text-[9px] text-slate-400">km/j</span>
+                  <span className="font-display text-base font-bold leading-none text-amber-400">
+                    {hud.gearLabel}
+                  </span>
+                  <span className="hidden font-mono-num text-[10px] text-sky-300 sm:inline">
+                    {hud.airBar.toFixed(1)}b
+                  </span>
+                  <span className="font-mono-num text-[10px] text-slate-300">{hud.fuelPct}%</span>
+                </div>
                 <button
-                  onPointerDown={(e) => {
-                    e.preventDefault();
-                    onTouchControl('brake', true);
-                  }}
-                  onPointerUp={() => onTouchControl('brake', false)}
-                  onPointerCancel={() => onTouchControl('brake', false)}
-                  onPointerLeave={() => onTouchControl('brake', false)}
-                  className="flex h-14 w-16 items-center justify-center rounded-xl border border-red-400/50 bg-red-900/85 text-xs font-bold text-white active:bg-red-700"
+                  type="button"
+                  onClick={() => setDockOpen((o) => !o)}
+                  className="flex cursor-pointer items-center gap-1 rounded-xl border border-white/15 bg-[#0b1118]/92 px-2.5 py-2 text-[10px] font-semibold text-slate-200 hover:text-white"
                 >
-                  REM
-                </button>
-                <button
-                  onPointerDown={(e) => {
-                    e.preventDefault();
-                    onTouchControl('gas', true);
-                  }}
-                  onPointerUp={() => onTouchControl('gas', false)}
-                  onPointerCancel={() => onTouchControl('gas', false)}
-                  onPointerLeave={() => onTouchControl('gas', false)}
-                  className="flex h-14 w-16 items-center justify-center rounded-xl border border-emerald-400/50 bg-emerald-800/88 text-xs font-bold text-white active:bg-emerald-600"
-                >
-                  GAS
+                  {dockOpen ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                  <span className="hidden sm:inline">{dockOpen ? 'Tutup' : 'Kontrol'}</span>
                 </button>
               </div>
-            )}
-          </div>
-        )}
+            </div>
 
+            {/* RIGHT THUMB ZONE: Compact Persneling + Rem Angin right above Vertical REM & GAS Pedals */}
+            <div className="pointer-events-auto flex flex-col items-end gap-1.5">
+              {/* Compact touch shifter + air brake strip */}
+              <div className="flex items-center gap-1.5 rounded-xl border border-white/15 bg-[#0b1118]/92 p-1.5 shadow-2xl">
+                {!hud.manualGear ? (
+                  <div className="flex items-center gap-1">
+                    {(['R', 'N', 'D'] as const).map((m) => {
+                      const active = hud.autoDriveMode === m;
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => onSetAutoDrive(m)}
+                          className={`flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border font-mono-num text-xs font-bold ${
+                            active
+                              ? m === 'R'
+                                ? 'border-rose-400 bg-rose-500/35 text-rose-100'
+                                : m === 'N'
+                                ? 'border-amber-400 bg-amber-500/35 text-amber-100'
+                                : 'border-emerald-400 bg-emerald-500/35 text-emerald-100'
+                              : 'border-white/10 bg-white/[0.04] text-slate-300'
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onShiftGear(-1)}
+                      className="flex h-9 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-sm font-bold text-slate-100"
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSetGear(hud.gearIndex === -1 ? 0 : -1)}
+                      className={`flex h-9 min-w-[34px] cursor-pointer items-center justify-center rounded-lg border px-1.5 font-mono-num text-xs font-bold ${
+                        hud.gearIndex === -1
+                          ? 'border-rose-400 bg-rose-500/35 text-rose-100'
+                          : hud.gearIndex === 0
+                          ? 'border-amber-400 bg-amber-500/35 text-amber-100'
+                          : 'border-emerald-400 bg-emerald-500/35 text-emerald-100'
+                      }`}
+                    >
+                      {hud.gearLabel}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onShiftGear(1)}
+                      className="flex h-9 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-sm font-bold text-slate-100"
+                    >
+                      +
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onToggleManualGear}
+                  title="Ganti Matik / Manual"
+                  className="flex h-9 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] px-2 font-mono-num text-[10px] font-bold text-slate-200"
+                >
+                  {hud.manualGear ? 'M' : 'A'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onToggleAirBrake}
+                  title="Rem Angin"
+                  className={`flex h-9 cursor-pointer flex-col items-center justify-center rounded-lg border px-2 leading-none ${
+                    hud.airBrake
+                      ? 'border-red-400 bg-red-600/40 text-red-100'
+                      : hud.airPressure < 35
+                      ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
+                      : 'border-sky-400/40 bg-sky-500/15 text-sky-200'
+                  }`}
+                >
+                  <span className="text-[11px] font-black">P</span>
+                  <span className="font-mono-num text-[8px]">{hud.airBar.toFixed(1)}b</span>
+                </button>
+              </div>
+
+              {/* Vertical Ergonomic REM & GAS Pedals */}
+              {showPedals && (
+                <div className="flex items-end gap-2">
+                  <button
+                    type="button"
+                    {...makeTouchHandlers('brake')}
+                    className="flex h-20 w-[4.5rem] touch-none select-none flex-col items-center justify-end rounded-2xl border-2 border-red-400/70 bg-red-900/90 pb-2.5 text-xs font-extrabold tracking-wide text-white shadow-2xl active:scale-95 active:bg-red-600 sm:h-24 sm:w-24"
+                  >
+                    <span className="mb-1.5 h-1.5 w-8 rounded-full bg-red-200/60" />
+                    <span>REM</span>
+                  </button>
+                  <button
+                    type="button"
+                    {...makeTouchHandlers('gas')}
+                    className="flex h-24 w-[4.5rem] touch-none select-none flex-col items-center justify-end rounded-2xl border-2 border-emerald-400/70 bg-emerald-800/92 pb-2.5 text-xs font-extrabold tracking-wide text-white shadow-2xl active:scale-95 active:bg-emerald-600 sm:h-28 sm:w-24"
+                  >
+                    <span className="mb-1.5 h-1.5 w-8 rounded-full bg-emerald-200/60" />
+                    <span className="mb-1 h-1.5 w-8 rounded-full bg-emerald-200/40" />
+                    <span>GAS</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        ) : (
         <div className="flex items-end justify-between gap-3">
-          {/* Analog Speedometer Cluster */}
+          {/* Analog Speedometer Cluster (Desktop PC / Gamepad) */}
           <div className="pointer-events-auto hidden sm:block">
             <Speedometer hud={hud} />
           </div>
 
-          {/* Mobile compact numeric readout */}
+          {/* Mobile compact numeric readout fallback */}
           <div className="flex items-center gap-2 rounded-lg border border-white/15 bg-[#0b1118]/92 px-3 py-1.5 sm:hidden">
             <span className="font-mono-num text-xl font-bold text-white">{hud.speedKmh}</span>
             <span className="text-[10px] text-slate-400">km/j</span>
@@ -724,7 +1208,196 @@ export function HUD({
           </div>
 
           {/* Unified Collapsible Console Dock (bottom-right) */}
-          <div className="pointer-events-auto flex flex-col items-end gap-1">
+          <div className="pointer-events-auto flex flex-col items-end gap-1.5">
+            {/* Tactile Persneling Gigi & Rem Angin Panel */}
+            <div className="hud-scroll flex max-w-[94vw] items-stretch gap-2 overflow-x-auto rounded-xl border border-white/15 bg-[#0b1118]/92 px-2.5 py-2 shadow-2xl">
+              {/* Gear Shifter (Matik R/N/D or Manual R/N/1-6) */}
+              <div className="flex shrink-0 flex-col justify-between gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                      Persneling
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono-num text-[11px] font-bold leading-none ${
+                        !hud.engineOn
+                          ? 'bg-slate-700/60 text-slate-400'
+                          : hud.gearIndex === -1
+                          ? 'bg-rose-500/25 text-rose-300'
+                          : hud.gearIndex === 0
+                          ? 'bg-amber-500/25 text-amber-300'
+                          : 'bg-emerald-500/25 text-emerald-300'
+                      }`}
+                    >
+                      {hud.gearLabel}
+                    </span>
+                  </div>
+                  <button
+                    onClick={onToggleManualGear}
+                    title="Ganti Transmisi Matik / Manual (M)"
+                    className={`cursor-pointer rounded border px-1.5 py-0.5 font-mono-num text-[10px] font-bold transition-colors ${
+                      hud.manualGear
+                        ? 'border-amber-400/70 bg-amber-500/20 text-amber-300'
+                        : 'border-sky-400/50 bg-sky-500/15 text-sky-300 hover:bg-sky-500/25'
+                    }`}
+                  >
+                    {hud.manualGear ? 'MANUAL' : 'MATIK'}
+                  </button>
+                </div>
+
+                {!hud.manualGear ? (
+                  <div className="flex items-center gap-1.5">
+                    {(['R', 'N', 'D'] as const).map((mode) => {
+                      const active = hud.autoDriveMode === mode;
+                      const activeClass =
+                        mode === 'R'
+                          ? 'border-rose-400 bg-rose-500/30 text-rose-100 shadow-sm shadow-rose-500/30'
+                          : mode === 'N'
+                          ? 'border-amber-400 bg-amber-500/30 text-amber-100 shadow-sm shadow-amber-500/30'
+                          : 'border-emerald-400 bg-emerald-500/30 text-emerald-100 shadow-sm shadow-emerald-500/30';
+                      const labelSub =
+                        mode === 'R' ? 'Mundur' : mode === 'N' ? 'Netral' : 'Jalan';
+                      return (
+                        <button
+                          key={mode}
+                          onClick={() => onSetAutoDrive(mode)}
+                          title={`Gigi ${labelSub} (${mode})`}
+                          className={`flex min-w-[46px] cursor-pointer flex-col items-center justify-center rounded-lg border px-2 py-1 transition-colors ${
+                            active
+                              ? activeClass
+                              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+                          }`}
+                        >
+                          <span className="font-mono-num text-sm font-bold leading-none">
+                            {mode}
+                          </span>
+                          <span className="mt-0.5 text-[9px] leading-none opacity-80">
+                            {labelSub}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={() => onSetGear(-1)}
+                      title="Gigi Mundur (R)"
+                      className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border font-mono-num text-xs font-bold transition-colors ${
+                        hud.gearIndex === -1
+                          ? 'border-rose-400 bg-rose-500/30 text-rose-100'
+                          : 'border-white/10 bg-white/[0.04] text-rose-300/80 hover:bg-white/10'
+                      }`}
+                    >
+                      R
+                    </button>
+                    <button
+                      onClick={() => onSetGear(0)}
+                      title="Gigi Netral (N)"
+                      className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border font-mono-num text-xs font-bold transition-colors ${
+                        hud.gearIndex === 0
+                          ? 'border-amber-400 bg-amber-500/30 text-amber-100'
+                          : 'border-white/10 bg-white/[0.04] text-amber-300/80 hover:bg-white/10'
+                      }`}
+                    >
+                      N
+                    </button>
+                    {[1, 2, 3, 4, 5, 6].map((g) => (
+                      <button
+                        key={g}
+                        onClick={() => onSetGear(g)}
+                        title={`Gigi ${g}`}
+                        className={`flex h-8 w-7 cursor-pointer items-center justify-center rounded-md border font-mono-num text-xs font-bold transition-colors ${
+                          hud.gearIndex === g
+                            ? 'border-emerald-400 bg-emerald-500/30 text-emerald-100'
+                            : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10 hover:text-white'
+                        }`}
+                      >
+                        {g}
+                      </button>
+                    ))}
+                    <div className="ml-0.5 flex flex-col gap-0.5">
+                      <button
+                        onClick={() => onShiftGear(1)}
+                        title="Naik Gigi (E)"
+                        className="flex h-[15px] w-6 cursor-pointer items-center justify-center rounded border border-white/15 bg-white/[0.06] text-[10px] font-bold leading-none text-slate-200 hover:bg-white/15"
+                      >
+                        +
+                      </button>
+                      <button
+                        onClick={() => onShiftGear(-1)}
+                        title="Turun Gigi (Q)"
+                        className="flex h-[15px] w-6 cursor-pointer items-center justify-center rounded border border-white/15 bg-white/[0.06] text-[10px] font-bold leading-none text-slate-200 hover:bg-white/15"
+                      >
+                        −
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Divider */}
+              <div className="w-px shrink-0 bg-white/10" />
+
+              {/* Dedicated Rem Angin (Air Brake / Parking Hold) */}
+              <button
+                onClick={onToggleAirBrake}
+                title="Aktifkan / Lepas Rem Angin (U)"
+                className={`flex min-w-[116px] shrink-0 cursor-pointer flex-col justify-between gap-1.5 rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                  hud.airBrake
+                    ? 'border-red-400 bg-red-600/30 text-red-100 shadow-sm shadow-red-500/30'
+                    : hud.airPressure < 35
+                    ? 'border-amber-400/70 bg-amber-500/15 text-amber-200'
+                    : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
+                }`}
+              >
+                <div className="flex w-full items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`flex h-5 w-5 items-center justify-center rounded-full border text-[10px] font-black leading-none ${
+                        hud.airBrake
+                          ? 'border-red-200 bg-red-500 text-white'
+                          : 'border-sky-300/60 bg-sky-500/15 text-sky-300'
+                      }`}
+                    >
+                      P
+                    </span>
+                    <span className="text-[11px] font-bold leading-tight">Rem Angin</span>
+                  </div>
+                  <span
+                    className={`rounded px-1 py-0.5 font-mono-num text-[9px] font-bold leading-none ${
+                      hud.airBrake
+                        ? 'bg-red-500 text-white'
+                        : 'bg-white/10 text-slate-300'
+                    }`}
+                  >
+                    {hud.airBrake ? 'ON' : 'U'}
+                  </span>
+                </div>
+
+                <div className="w-full space-y-1">
+                  <div className="flex items-center justify-between font-mono-num text-[10px] leading-none">
+                    <span className={hud.airBrake ? 'text-red-200' : 'text-sky-300'}>
+                      {hud.airBar.toFixed(1)} bar
+                    </span>
+                    <span className="opacity-75">{Math.round(hud.airPressure)}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/50">
+                    <div
+                      className={`h-full transition-all duration-150 ${
+                        hud.airBrake
+                          ? 'bg-red-400'
+                          : hud.airPressure < 35
+                          ? 'bg-amber-400'
+                          : 'bg-sky-400'
+                      }`}
+                      style={{ width: `${Math.max(4, Math.min(100, hud.airPressure))}%` }}
+                    />
+                  </div>
+                </div>
+              </button>
+            </div>
+
             <button
               onClick={() => setDockOpen((o) => !o)}
               className="flex cursor-pointer items-center gap-1 rounded-t-lg border border-b-0 border-white/15 bg-[#0b1118]/92 px-2.5 py-1 text-[10px] font-medium text-slate-300 hover:text-white"
@@ -915,6 +1588,7 @@ export function HUD({
             )}
           </div>
         </div>
+        )}
       </div>
     </div>
   );

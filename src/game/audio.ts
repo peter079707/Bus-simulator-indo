@@ -683,6 +683,28 @@ export class BusAudioEngine {
     sub.stop(t + 1.6);
   }
 
+  public playNavChime(): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    const osc1 = this.ctx.createOscillator();
+    const osc2 = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc1.type = 'sine';
+    osc2.type = 'sine';
+    osc1.frequency.setValueAtTime(660, t);
+    osc2.frequency.setValueAtTime(880, t + 0.09);
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(0.09, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.28);
+    osc1.connect(g);
+    osc2.connect(g);
+    g.connect(this.masterGain);
+    osc1.start(t);
+    osc1.stop(t + 0.14);
+    osc2.start(t + 0.09);
+    osc2.stop(t + 0.28);
+  }
+
   public dispose(): void {
     if (this.ctx) {
       void this.ctx.close();
