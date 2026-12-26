@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Peta Bebas Pekanbaru</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#8fb87a;font-family:system-ui,sans-serif;color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{display:block}
+.box{position:fixed;background:#0b1118e6;border-radius:12px;padding:8px 10px}
+#top{top:8px;left:8px;right:8px;display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+select,button{background:#1e293b;color:#fff;border:1px solid #475569;border-radius:8px;padding:8px;font-size:14px}
+#info{width:100%;font-size:13px}
+#wheel{position:fixed;left:14px;bottom:18px;width:150px;height:150px;border-radius:50%;border:14px solid #1e293b;box-sizing:border-box;background:#0b1118aa;touch-action:none}
+#wheel:before{content:"";position:absolute;left:54px;top:-12px;width:14px;height:22px;background:#f59e0b;border-radius:3px}
+#wheel:after{content:"";position:absolute;left:8px;right:8px;top:57px;height:9px;background:#64748b;border-radius:5px}
+#pedals{position:fixed;right:10px;bottom:18px;display:flex;gap:8px;align-items:flex-end}
+#pedals button{width:74px;height:100px;font-weight:700;touch-action:none}
+#gas{background:#065f46;height:130px!important}#rem{background:#7f1d1d}
+#gear{position:fixed;right:10px;bottom:158px;width:74px}
+#credit{position:fixed;right:4px;bottom:2px;font-size:10px;color:#111}
+</style>
+</head>
+<body>
+<div id="top" class="box">
+  <select id="place">
+    <option value="0.5175,101.44695">Depo Sudirman</option>
+    <option value="0.5400,101.4355">Jembatan Siak III</option>
+    <option value="0.4998,101.4194">Mall SKA</option>
+    <option value="0.4783,101.4547">MTQ Sudirman</option>
+    <option value="gps">Lokasi saya (GPS)</option>
+  </select>
+  <button id="cam">Kamera</button>
+  <button id="reset">Ke jalan</button>
+  <div id="info">Memuat peta…</div>
+</div>
+<div id="wheel"></div>
+<button id="gear">D (maju)</button>
+<div id="pedals"><button id="rem">REM</button><button id="gas">GAS</button></div>
+<div id="credit">© kontributor OpenStreetMap</div>
+
+<script type="module">
+import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+
+const $ = (id) => document.getElementById(id);
+const RADIUS = 900;
+const WIDTH = { motorway:14, trunk:14, primary:12, secondary:10, tertiary:8.5, unclassified:6.5,
+  residential:6, living_street:5, service:4, track:3.2, footway:1.8, path:1.6, pedestrian:4 };
+const SERVERS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#bcd9ee');
+scene.fog = new THREE.Fog('#bcd9ee', 220, 700);
+const camera = new THREE.PerspectiveCamera(60, 1, 0.5, 1500);
+scene.add(new THREE.HemisphereLight('#ffffff', '#5c7a4a', 1.6));
+const sun = new THREE.DirectionalLight('#fff2d6', 1.2); sun.position.set(80, 140, 40); scene.add(sun);
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(4000, 4000), new THREE.MeshLambertMaterial({ color: '#8fb87a' }));
+ground.rotation.x = -Math.PI / 2; ground.position.y = -0.05; scene.add(ground);
+function resize() { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
+addEventListener('resize', resize); resize();
+
+// ---- Bus (panjang 12 m, ukuran asli) ----
+const bus = new THREE.Group();
+const box = (w, h, l, color, x, y, z) => {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, l), new THREE.MeshLambertMaterial({ color }));
+  m.position.set(x, y, z); bus.add(m); return m;
+};
+box(2.5, 2.3, 12, '#e8503a', 0, 1.85, 0);
+box(2.56, 0.9, 11, '#1b2a3d', 0, 2.3, -0.2);
+box(2.5, 0.25, 12, '#f8fafc', 0, 3.1, 0);
+box(2.2, 1.3, 0.1, '#1b2a3d', 0, 2.2, 6.0);
+for (const x of [-1.2, 1.2]) for (const z of [-3.6, 3.6]) box(0.35, 1.0, 1.0, '#111418', x, 0.55, z);
+scene.add(bus);
+
+// ---- Data peta ----
+let roads = null, segments = [], grid = new Map();
+const CELL = 40;
+
+async function download(lat, lon) {
+  const key = `osm:${lat.toFixed(4)},${lon.toFixed(4)}`;
+  try { const c = localStorage.getItem(key); if (c) return JSON.parse(c); } catch {}
+  const q = `[out:json][timeout:25];way["highway"](around:${RADIUS},${lat},${lon});out geom;`;
+  for (const url of SERVERS) {
+    try {
+      const res = await fetch(url, { method: 'POST', body: new URLSearchParams({ data: q }), signal: AbortSignal.timeout(30000) });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (!data.elements?.length) continue;
+      try { localStorage.setItem(key, JSON.stringify(data)); } catch {}
+      return data;
+    } catch {}
+  }
+  throw new Error('Server peta tidak merespons. Pilih lokasi lagi untuk mencoba ulang.');
+}
+
+function ribbonMesh(list, extra, y, color) {
+  const pos = [];
+  const tri = (a, b, c) => pos.push(a[0], y, a[1], b[0], y, b[1], c[0], y, c[1]);
+  for (const r of list) {
+    const h = r.w / 2 + extra;
+    r.pts.forEach((p, i) => {
+      // bulatan di tiap titik supaya sambungan & simpang tertutup rapi
+      for (let k = 0; k < 10; k++) {
+        const a = (k / 10) * Math.PI * 2, b = ((k + 1) / 10) * Math.PI * 2;
+        tri(p, [p[0] + Math.cos(b) * h, p[1] + Math.sin(b) * h], [p[0] + Math.cos(a) * h, p[1] + Math.sin(a) * h]);
+      }
+      if (!i) return;
+      const o = r.pts[i - 1], dx = p[0] - o[0], dz = p[1] - o[1], len = Math.hypot(dx, dz) || 1;
+      const nx = (-dz / len) * h, nz = (dx / len) * h;
+      const A = [o[0] + nx, o[1] + nz], B = [o[0] - nx, o[1] - nz], C = [p[0] + nx, p[1] + nz], D = [p[0] - nx, p[1] - nz];
+      tri(A, C, B); tri(B, C, D);
+    });
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  return new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide }));
+}
+
+function build(data, lat, lon) {
+  if (roads) { scene.remove(roads); roads.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); }); }
+  const mx = 111320 * Math.cos(lat * Math.PI / 180), mz = 110540;
+  const list = data.elements.filter((e) => e.geometry).map((e) => {
+    const type = e.tags.highway.replace('_link', '');
+    return { type, name: e.tags.name, w: WIDTH[type] || 0,
+      // skala asli 1:1. +x = timur, -z = utara
+      pts: e.geometry.map((p) => [(p.lon - lon) * mx, -(p.lat - lat) * mz]) };
+  }).filter((r) => r.w);
+  roads = new THREE.Group();
+  const paths = list.filter((r) => r.w < 2), drive = list.filter((r) => r.w >= 2);
+  roads.add(ribbonMesh(drive, 1.2, 0.0, '#d8d2c4'));
+  roads.add(ribbonMesh(paths, 0, 0.01, '#cbb78f'));
+  roads.add(ribbonMesh(drive, 0, 0.04, '#3b4049'));
+  roads.add(ribbonMesh(drive.filter((r) => r.w >= 8).map((r) => ({ ...r, w: 0.25 })), 0, 0.07, '#e5e7eb'));
+  scene.add(roads);
+  segments = []; grid = new Map();
+  for (const r of drive) for (let i = 1; i < r.pts.length; i++) {
+    const s = { a: r.pts[i - 1], b: r.pts[i], w: r.w, name: r.name || (r.type === 'service' ? 'Gang / jalan servis' : 'Jalan tanpa nama') };
+    segments.push(s);
+    for (let x = Math.floor((Math.min(s.a[0], s.b[0]) - 8) / CELL); x <= Math.floor((Math.max(s.a[0], s.b[0]) + 8) / CELL); x++)
+      for (let z = Math.floor((Math.min(s.a[1], s.b[1]) - 8) / CELL); z <= Math.floor((Math.max(s.a[1], s.b[1]) + 8) / CELL); z++) {
+        const k = x + ',' + z; if (!grid.has(k)) grid.set(k, []); grid.get(k).push(s);
+      }
+  }
+}
+
+function nearest(x, z, list) {
+  let best = null;
+  for (const s of list) {
+    const dx = s.b[0] - s.a[0], dz = s.b[1] - s.a[1];
+    const t = Math.max(0, Math.min(1, ((x - s.a[0]) * dx + (z - s.a[1]) * dz) / (dx * dx + dz * dz || 1)));
+    const px = s.a[0] + dx * t, pz = s.a[1] + dz * t, d = Math.hypot(x - px, z - pz);
+    if (!best || d < best.d) best = { d, px, pz, yaw: Math.atan2(dx, dz), s };
+  }
+  return best;
+}
+
+// ---- Keadaan & kontrol ----
+const pos = { x: 0, z: 0 };
+let heading = 0, speed = 0, steer = 0, wheelDeg = 0, dragId = null, lastAng = 0, dir = 1, camMode = 0, ready = false;
+const held = { gas: false, rem: false }, keys = {};
+
+function toRoad() {
+  const big = segments.filter((s) => s.w >= 6);
+  const n = nearest(pos.x, pos.z, big.length ? big : segments);
+  if (!n) return;
+  pos.x = n.px; pos.z = n.pz; heading = n.yaw; speed = 0;
+}
+
+async function load() {
+  ready = false; speed = 0;
+  $('info').textContent = 'Memuat peta…';
+  try {
+    let lat, lon;
+    if ($('place').value === 'gps') {
+      const p = await new Promise((ok, no) => navigator.geolocation.getCurrentPosition(ok, () => no(new Error('GPS ditolak atau tidak tersedia.')), { enableHighAccuracy: true, timeout: 15000 }));
+      lat = p.coords.latitude; lon = p.coords.longitude;
+    } else [lat, lon] = $('place').value.split(',').map(Number);
+    build(await download(lat, lon), lat, lon);
+    pos.x = 0; pos.z = 0; toRoad(); ready = true;
+  } catch (e) { $('info').textContent = e.message; }
+}
+$('place').onchange = load;
+$('reset').onclick = toRoad;
+$('cam').onclick = () => { camMode = (camMode + 1) % 3; };
+$('gear').onclick = () => { if (Math.abs(speed) < 0.5) { dir = -dir; $('gear').textContent = dir > 0 ? 'D (maju)' : 'R (mundur)'; } };
+
+for (const id of ['gas', 'rem']) {
+  const el = $(id);
+  el.onpointerdown = (e) => { el.setPointerCapture(e.pointerId); held[id] = true; };
+  el.onpointerup = el.onpointercancel = el.onlostpointercapture = () => { held[id] = false; };
+  el.oncontextmenu = (e) => e.preventDefault();
+}
+const wheel = $('wheel');
+const angleOf = (e) => { const r = wheel.getBoundingClientRect(); return Math.atan2(e.clientY - r.top - r.height / 2, e.clientX - r.left - r.width / 2) * 180 / Math.PI; };
+wheel.onpointerdown = (e) => { dragId = e.pointerId; lastAng = angleOf(e); wheel.setPointerCapture(dragId); };
+wheel.onpointermove = (e) => {
+  if (e.pointerId !== dragId) return;
+  const a = angleOf(e); let d = a - lastAng; lastAng = a;
+  if (d > 180) d -= 360; if (d < -180) d += 360;
+  wheelDeg = Math.max(-360, Math.min(360, wheelDeg + d));
+};
+wheel.onpointerup = wheel.onpointercancel = wheel.onlostpointercapture = () => { dragId = null; };
+wheel.oncontextmenu = (e) => e.preventDefault();
+addEventListener('keydown', (e) => { keys[e.key] = true; });
+addEventListener('keyup', (e) => { keys[e.key] = false; });
+
+let last = performance.now();
+function tick(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const k = (keys.ArrowRight ? 1 : 0) - (keys.ArrowLeft ? 1 : 0);
+  if (k) wheelDeg = Math.max(-360, Math.min(360, wheelDeg + k * 320 * dt));
+  else if (dragId === null) wheelDeg = Math.sign(wheelDeg) * Math.max(0, Math.abs(wheelDeg) - 420 * dt);
+  wheel.style.transform = `rotate(${wheelDeg}deg)`;
+  if (ready) {
+    const near = nearest(pos.x, pos.z, grid.get(Math.floor(pos.x / CELL) + ',' + Math.floor(pos.z / CELL)) || []);
+    const onRoad = near && near.d <= near.s.w / 2 + 1.2;
+    if (held.gas || keys.ArrowUp) speed += dir * 2.2 * dt;
+    if (held.rem || keys.ArrowDown) speed = Math.sign(speed) * Math.max(0, Math.abs(speed) - 7 * dt);
+    speed = Math.sign(speed) * Math.max(0, Math.abs(speed) - (0.25 + (onRoad ? 0 : 3)) * dt);
+    speed = Math.max(-4, Math.min(onRoad ? 19 : 4, speed + (!onRoad && (held.gas || keys.ArrowUp) ? dir * 2 * dt : 0)));
+    // setir diputar kanan (positif) = bus belok kanan
+    steer = THREE.MathUtils.damp(steer, -(wheelDeg / 360) * 0.65 / (1 + Math.abs(speed) * 0.06), 7, dt);
+    heading += (speed * Math.tan(steer) / 6) * dt;
+    pos.x += Math.sin(heading) * speed * dt;
+    pos.z += Math.cos(heading) * speed * dt;
+    $('info').textContent = `${Math.round(Math.abs(speed) * 3.6)} km/j · ${onRoad ? near.s.name : 'di luar jalan'}`;
+  }
+  bus.position.set(pos.x, 0.05, pos.z); bus.rotation.y = heading;
+  const [back, up] = [[22, 11], [45, 40], [1, 140]][camMode];
+  camera.position.set(pos.x - Math.sin(heading) * back, up, pos.z - Math.cos(heading) * back);
+  camera.lookAt(pos.x + Math.sin(heading) * 8, 1.5, pos.z + Math.cos(heading) * 8);
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+load();
+</script>
+</body>
+</html>
