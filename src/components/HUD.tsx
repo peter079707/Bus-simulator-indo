@@ -108,7 +108,8 @@ const POI_META: Record<LocationKind, { label: string; colorClass: string; bgClas
   spbu: { label: 'SPBU & Bengkel', colorClass: 'text-emerald-300', bgClass: 'bg-emerald-500/20 text-emerald-300' },
 };
 
-const STEER_MAX_DEG = 115;
+const STEER_MAX_DEG = 360; // 1 putaran penuh tiap sisi (2 putaran lock-to-lock)
+const STEER_RETURN_DEG_PER_SEC = 520;
 
 function NavArrowIcon({ action }: { action: NavAction }) {
   if (action === 'arrive') {
@@ -256,6 +257,12 @@ export function HUD({
   onTouchControlRef.current = onTouchControl;
   onWheelSteerRef.current = onWheelSteer;
 
+  const steerReturnRef = useRef<number | null>(null);
+  const stopSteerReturn = () => {
+    if (steerReturnRef.current !== null) cancelAnimationFrame(steerReturnRef.current);
+    steerReturnRef.current = null;
+  };
+
   // Ensure pedals/wheel never stay stuck after app switch, notification shade, or unmount on Android
   useEffect(() => {
     const releaseAllTouch = () => {
@@ -265,6 +272,7 @@ export function HUD({
           onTouchControlRef.current(key, false);
         }
       });
+      stopSteerReturn();
       wheelDragRef.current = { active: false, pointerId: null, lastAngle: 0, deg: 0 };
       setWheelDeg(0);
       setDraggingWheel(false);
@@ -285,6 +293,7 @@ export function HUD({
   // Reset wheel angle cleanly when switching away from wheel mode
   useEffect(() => {
     if (hud.steerMode !== 'wheel') {
+      stopSteerReturn();
       wheelDragRef.current = { active: false, pointerId: null, lastAngle: 0, deg: 0 };
       setWheelDeg(0);
       setDraggingWheel(false);
@@ -331,6 +340,7 @@ export function HUD({
     if (wheelDragRef.current.active && wheelDragRef.current.pointerId !== e.pointerId) return;
     const el = wheelRef.current;
     if (!el) return;
+    stopSteerReturn(); // tangkap setir di posisi terakhirnya
     try {
       el.setPointerCapture(e.pointerId);
     } catch {
@@ -386,14 +396,32 @@ export function HUD({
     } catch {
       // Ignore already released pointer
     }
-    wheelDragRef.current = { active: false, pointerId: null, lastAngle: 0, deg: 0 };
-    setWheelDeg(0);
-    setDraggingWheel(false);
-    onWheelSteer(0);
+    wheelDragRef.current.active = false;
+    wheelDragRef.current.pointerId = null;
+
+    // Setir kembali ke tengah secara bertahap, tidak langsung loncat
+    let last = performance.now();
+    const step = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+      last = now;
+      const cur = wheelDragRef.current.deg;
+      const next = Math.sign(cur) * Math.max(0, Math.abs(cur) - STEER_RETURN_DEG_PER_SEC * dt);
+      wheelDragRef.current.deg = next;
+      setWheelDeg(next);
+      onWheelSteerRef.current(-next / STEER_MAX_DEG);
+      if (next !== 0) {
+        steerReturnRef.current = requestAnimationFrame(step);
+      } else {
+        steerReturnRef.current = null;
+        setDraggingWheel(false);
+      }
+    };
+    stopSteerReturn();
+    steerReturnRef.current = requestAnimationFrame(step);
   };
 
   // Visual wheel rotation: show player drag immediately, otherwise reflect actual steering angle
-  const displayedWheelDeg = draggingWheel ? wheelDeg : (-hud.steerAngle * 180) / Math.PI * 2.2;
+  const displayedWheelDeg = draggingWheel ? wheelDeg : (-hud.steerAngle / 0.62) * STEER_MAX_DEG;
 
   const bearingDeg = (-hud.poiBearingRad * 180) / Math.PI;
   const repairBearingDeg = (-hud.nearestRepairBearingRad * 180) / Math.PI;
