@@ -55,12 +55,51 @@ export function Speedometer({ hud }: SpeedometerProps) {
       {/* Top indicators */}
       <div className="flex items-center justify-between px-1">
         <ArrowLeft size={15} strokeWidth={2.5} className={leftSignalOn ? 'text-amber-400' : 'text-white/20'} />
-        <div className="flex items-center gap-2 text-[10px] font-medium">
-          <Lightbulb size={12} className={hud.headlights ? 'text-sky-300' : 'text-white/20'} />
-          <CloudRain size={12} className={hud.wipers ? 'text-sky-300' : 'text-white/20'} />
+        <div className="flex items-center gap-1.5 text-[10px] font-medium">
+          <span
+            className={`flex items-center gap-0.5 ${
+              hud.highBeamFlash || hud.lightMode === 'high'
+                ? 'font-bold text-white'
+                : hud.lightMode === 'low'
+                ? 'text-sky-300'
+                : hud.lightMode === 'parking'
+                ? 'text-amber-300'
+                : 'text-white/20'
+            }`}
+            title="Mode Lampu"
+          >
+            <Lightbulb size={12} />
+            {(hud.highBeamFlash || hud.lightMode === 'high') && <span className="text-[8px]">HI</span>}
+            {!hud.highBeamFlash && hud.lightMode === 'parking' && <span className="text-[8px]">KT</span>}
+          </span>
+          <span
+            className={`flex items-center gap-0.5 ${hud.wiperMode !== 'off' ? 'text-sky-300' : 'text-white/20'}`}
+            title="Mode Wiper"
+          >
+            <CloudRain size={12} />
+            {hud.wiperMode !== 'off' && (
+              <span className="text-[8px] font-bold">
+                {hud.wiperMode === 'int' ? 'I' : hud.wiperMode === 'low' ? 'L' : 'H'}
+              </span>
+            )}
+          </span>
           <DoorOpen size={12} className={hud.doorsOpen ? 'text-amber-400' : 'text-white/20'} />
           <TriangleAlert size={12} className={hud.blinker === 'hazard' && hud.blinkerOn ? 'text-amber-400' : 'text-white/20'} />
-          <span className={hud.retarder ? 'font-bold text-amber-400' : 'text-white/20'}>RET</span>
+          <span
+            className={hud.airBrake ? 'rounded bg-red-600/80 px-1 text-[9px] font-black text-white' : 'text-white/20 font-bold'}
+            title="Rem Angin Parkir"
+          >
+            P
+          </span>
+          <span
+            className={hud.retarderLevel > 0 ? 'rounded bg-orange-500/30 px-1 text-[9px] font-bold text-amber-300' : 'text-white/20'}
+            title="Retarder"
+          >
+            {hud.retarderLevel > 0 ? `R${hud.retarderLevel}` : 'RET'}
+          </span>
+          {hud.reverseAlert && (
+            <span className="animate-pulse rounded bg-amber-500 px-1 text-[8px] font-black text-slate-950">REV</span>
+          )}
         </div>
         <ArrowRight size={15} strokeWidth={2.5} className={rightSignalOn ? 'text-amber-400' : 'text-white/20'} />
       </div>

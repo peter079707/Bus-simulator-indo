@@ -11,6 +11,9 @@ export type TrafficDensityMode = 'sepi' | 'normal' | 'padat';
 export type GameMode = 'title' | 'playing' | 'garage' | 'paused';
 export type CameraView = 0 | 1 | 2 | 3; // 0 chase, 1 cockpit, 2 door, 3 orbit
 export type BlinkerState = 'off' | 'left' | 'right' | 'hazard';
+export type LightMode = 'off' | 'parking' | 'low' | 'high';
+export type WiperMode = 'off' | 'int' | 'low' | 'high';
+export type RetarderLevel = 0 | 1 | 2 | 3;
 
 export interface BusSpec {
   id: string;
@@ -209,12 +212,20 @@ export interface HudSnapshot {
   alightingCount: number;
   boardingProgress: number;
   retarder: boolean;
+  retarderLevel: RetarderLevel;
   blinker: BlinkerState;
   blinkerOn: boolean;
   headlights: boolean;
+  lightMode: LightMode;
+  highBeamFlash: boolean;
+  cabinLight: boolean;
   wipers: boolean;
+  wiperMode: WiperMode;
   strobeLed: boolean;
   hornActive: boolean;
+  gasPedal: number; // 0..1 live pedal depression
+  brakePedal: number; // 0..1 live air-brake pedal depression
+  reverseAlert: boolean;
   cameraView: CameraView;
   cameraLabel: string;
   clockHour: number;

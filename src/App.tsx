@@ -149,10 +149,15 @@ export default function App() {
           onMiniMapRef={handleMiniMapRef}
           onToggleDoors={() => engineRef.current?.toggleDoors()}
           onToggleRetarder={() => engineRef.current?.toggleRetarder()}
+          onSetRetarderLevel={(lvl) => engineRef.current?.setRetarderLevel(lvl)}
           onCycleCamera={() => engineRef.current?.cycleCamera()}
           onSetBlinker={(s) => engineRef.current?.setBlinker(s)}
           onToggleHeadlights={() => engineRef.current?.toggleHeadlights()}
+          onSetLightMode={(m) => engineRef.current?.setLightMode(m)}
+          onSetHighBeamFlash={(a) => engineRef.current?.setHighBeamFlash(a)}
+          onToggleCabinLight={() => engineRef.current?.toggleCabinLight()}
           onToggleWipers={() => engineRef.current?.toggleWipers()}
+          onSetWiperMode={(m) => engineRef.current?.setWiperMode(m)}
           onSetHorn={(a) => engineRef.current?.setHorn(a)}
           onToggleManualGear={() => engineRef.current?.toggleManualGear()}
           onShiftGear={(d) => engineRef.current?.shiftGear(d)}

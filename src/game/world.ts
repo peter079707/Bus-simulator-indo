@@ -103,10 +103,14 @@ export interface BuiltWorld {
   moonDisc: THREE.Mesh;
   sampleAt: (u: number) => RoadSample;
   findClosest: (x: number, z: number) => { sample: RoadSample; distSq: number; lateral: number };
+  getTerrainY: (x: number, z: number) => number;
   isOnBridge: (u: number) => boolean;
   updateStreaming: (playerX: number, playerZ: number) => void;
   dispose: () => void;
 }
+
+export const ROAD_DECK_Y = 0.04;
+export const SIDEWALK_Y = 0.16;
 
 const SAMPLE_COUNT = 960;
 
@@ -150,24 +154,69 @@ export function buildWorld(
     samples.push({ u, point: p.clone(), tangent: t.clone(), right, yaw, slope });
   }
 
-  // Smooth tangents & slopes across 1 neighbor pass to prevent jitter on sharp OSRM corners
-  const smoothedRights: THREE.Vector3[] = [];
-  const smoothedSlopes: number[] = [];
+  // Multi-pass closed-loop Gaussian smoothing on elevation, tangent, right, and slope
+  for (let pass = 0; pass < 6; pass++) {
+    const smY: number[] = [];
+    const smT: THREE.Vector3[] = [];
+    for (let i = 0; i < SAMPLE_COUNT; i++) {
+      const prev = samples[(i - 1 + SAMPLE_COUNT) % SAMPLE_COUNT];
+      const cur = samples[i];
+      const next = samples[(i + 1) % SAMPLE_COUNT];
+      smY.push(prev.point.y * 0.25 + cur.point.y * 0.5 + next.point.y * 0.25);
+      smT.push(
+        new THREE.Vector3()
+          .addScaledVector(prev.tangent, 0.25)
+          .addScaledVector(cur.tangent, 0.5)
+          .addScaledVector(next.tangent, 0.25)
+          .normalize(),
+      );
+    }
+    for (let i = 0; i < SAMPLE_COUNT; i++) {
+      samples[i].point.y = smY[i];
+      samples[i].tangent.copy(smT[i]);
+    }
+  }
+
+  // Recompute clean perpendicular right vectors, yaw, slope & cumulative arc length from smoothed samples
+  const arcLen = new Float32Array(SAMPLE_COUNT + 1);
   for (let i = 0; i < SAMPLE_COUNT; i++) {
-    const prev = samples[(i - 1 + SAMPLE_COUNT) % SAMPLE_COUNT];
     const cur = samples[i];
     const next = samples[(i + 1) % SAMPLE_COUNT];
-    const r = new THREE.Vector3()
-      .addScaledVector(prev.right, 0.25)
-      .addScaledVector(cur.right, 0.5)
-      .addScaledVector(next.right, 0.25)
-      .normalize();
-    smoothedRights.push(r);
-    smoothedSlopes.push(prev.slope * 0.25 + cur.slope * 0.5 + next.slope * 0.25);
+    const dx = next.point.x - cur.point.x;
+    const dy = next.point.y - cur.point.y;
+    const dz = next.point.z - cur.point.z;
+    const segLen = Math.hypot(dx, dz) || 1;
+    arcLen[i + 1] = arcLen[i] + Math.hypot(dx, dy, dz);
+    const tx = dx / segLen;
+    const tz = dz / segLen;
+    cur.tangent.set(tx, dy / segLen, tz).normalize();
+    cur.right.set(-tz, 0, tx).normalize();
+    cur.yaw = Math.atan2(tx, tz);
+    cur.slope = THREE.MathUtils.clamp(dy / segLen, -0.09, 0.09);
   }
-  for (let i = 0; i < SAMPLE_COUNT; i++) {
-    samples[i].right.copy(smoothedRights[i]);
-    samples[i].slope = smoothedSlopes[i];
+  const totalArcLen = Math.max(1, arcLen[SAMPLE_COUNT]);
+
+  // Smooth slopes & right vectors 2 more passes so ribbon corners stay silky-smooth
+  for (let pass = 0; pass < 3; pass++) {
+    const smR: THREE.Vector3[] = [];
+    const smS: number[] = [];
+    for (let i = 0; i < SAMPLE_COUNT; i++) {
+      const prev = samples[(i - 1 + SAMPLE_COUNT) % SAMPLE_COUNT];
+      const cur = samples[i];
+      const next = samples[(i + 1) % SAMPLE_COUNT];
+      smR.push(
+        new THREE.Vector3()
+          .addScaledVector(prev.right, 0.25)
+          .addScaledVector(cur.right, 0.5)
+          .addScaledVector(next.right, 0.25)
+          .normalize(),
+      );
+      smS.push(prev.slope * 0.25 + cur.slope * 0.5 + next.slope * 0.25);
+    }
+    for (let i = 0; i < SAMPLE_COUNT; i++) {
+      samples[i].right.copy(smR[i]);
+      samples[i].slope = smS[i];
+    }
   }
 
   // Continuous interpolated road sampler (eliminates vehicle/walker snapping!)
@@ -180,11 +229,11 @@ export function buildWorld(
     return interpolateSample(samples[i0], samples[i1], t, nu);
   };
 
-  // Segment-projected closest point (eliminates vertical pitch/height bumping!)
+  // Segment-projected closest point (tight stride = 2 so sharp corners never jump!)
   const findClosest = (x: number, z: number) => {
     let bestIdx = 0;
     let bestDistSq = Infinity;
-    for (let i = 0; i < SAMPLE_COUNT; i += 3) {
+    for (let i = 0; i < SAMPLE_COUNT; i += 2) {
       const p = samples[i].point;
       const d2 = (p.x - x) ** 2 + (p.z - z) ** 2;
       if (d2 < bestDistSq) {
@@ -229,6 +278,59 @@ export function buildWorld(
   const isOnBridge = (u: number) => {
     const nu = ((u % 1) + 1) % 1;
     return nu >= bU0 && nu <= bU1;
+  };
+
+  // Compute safe river surface Y directly beneath the lowest point of the bridge span
+  const bStartRaw = Math.floor(bU0 * SAMPLE_COUNT);
+  const bEndRaw = Math.floor(bU1 * SAMPLE_COUNT);
+  let bridgeMinY = Infinity;
+  for (let i = bStartRaw; i <= bEndRaw; i++) {
+    bridgeMinY = Math.min(bridgeMinY, samples[i % SAMPLE_COUNT].point.y);
+  }
+  const riverY = Math.max(-2.6, (Number.isFinite(bridgeMinY) ? bridgeMinY : 1.0) - 2.95);
+  const bridgeMidSample = sampleAt((bU0 + bU1) / 2);
+  const riverFwdX = Math.sin(bridgeMidSample.yaw);
+  const riverFwdZ = Math.cos(bridgeMidSample.yaw);
+
+  // Sculpted terrain height helper — hugs every road hill & embankment seamlessly, dips beneath river!
+  const terrainSampleStride = 4; // 240 fast reference samples for terrain sculpting
+  const getTerrainY = (x: number, z: number): number => {
+    let bestI = 0;
+    let bestD2 = Infinity;
+    for (let i = 0; i < SAMPLE_COUNT; i += terrainSampleStride) {
+      const p = samples[i].point;
+      const d2 = (p.x - x) ** 2 + (p.z - z) ** 2;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestI = i;
+      }
+    }
+    const dist = Math.sqrt(bestD2);
+    const roadY = samples[bestI].point.y;
+    const baseFlat = -0.35;
+    // Smooth blend: flush slightly under road deck -> gentle falloff toward natural ground
+    let y: number;
+    if (dist <= 11.5) {
+      y = roadY - 0.36;
+    } else if (dist >= 78) {
+      y = baseFlat + Math.sin(x * 0.011) * Math.cos(z * 0.013) * 0.55;
+    } else {
+      const t = (dist - 11.5) / (78 - 11.5);
+      const sm = t * t * (3 - 2 * t);
+      const outerY = baseFlat + Math.sin(x * 0.011) * Math.cos(z * 0.013) * 0.55;
+      y = (roadY - 0.36) * (1 - sm) + outerY * sm;
+    }
+
+    // Carve smooth river channel perpendicular beneath bridge center (width ~64m)
+    const alongBridge = (x - bridgeMidSample.point.x) * riverFwdX + (z - bridgeMidSample.point.z) * riverFwdZ;
+    const absAlong = Math.abs(alongBridge);
+    if (absAlong < 44) {
+      const rt = Math.max(0, Math.min(1, (absAlong - 20) / 24));
+      const rsm = rt * rt * (3 - 2 * rt);
+      const bedY = riverY - 1.6;
+      y = bedY * (1 - rsm) + y * rsm;
+    }
+    return y;
   };
 
   // --- 1. SKY DOME + DRIFTING CLOUDS ---
@@ -319,35 +421,42 @@ export function buildWorld(
   );
   rootGroup.add(moonDisc);
 
-  // --- 2. TERRAIN & TROPICAL RIAU VALLEY ---
+  // --- 2. SCULPTED TERRAIN & TROPICAL RIAU VALLEY ---
   const terrainMat = new THREE.MeshStandardMaterial({
     map: tex.grassMap,
     color: route.mode === 'akap' ? '#497a3e' : '#578246',
     roughness: 0.94,
   });
-  const ground = new THREE.Mesh(new THREE.PlaneGeometry(1800, 1800), terrainMat);
-  ground.rotation.x = -Math.PI / 2;
-  ground.position.y = -0.35;
+  const groundGeo = new THREE.PlaneGeometry(1800, 1800, 96, 96);
+  groundGeo.rotateX(-Math.PI / 2);
+  const gPos = groundGeo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < gPos.count; i++) {
+    const vx = gPos.getX(i);
+    const vz = gPos.getZ(i);
+    gPos.setY(i, getTerrainY(vx, vz));
+  }
+  groundGeo.computeVertexNormals();
+  const ground = new THREE.Mesh(groundGeo, terrainMat);
   ground.receiveShadow = true;
   rootGroup.add(ground);
 
   // River passing perpendicularly beneath bridge center (Sungai Siak / Sungai Kampar)
-  const bridgeMidSample = sampleAt((bU0 + bU1) / 2);
   const waterMaterial = new THREE.MeshStandardMaterial({
     map: tex.waterMap,
     color: '#1b6d8e',
     roughness: 0.14,
     metalness: 0.36,
   });
-  const riverGeo = new THREE.PlaneGeometry(820, 62);
+  const riverGeo = new THREE.PlaneGeometry(920, 68);
   riverGeo.rotateX(-Math.PI / 2);
   const riverMesh = new THREE.Mesh(riverGeo, waterMaterial);
   riverMesh.rotation.y = bridgeMidSample.yaw;
-  riverMesh.position.set(bridgeMidSample.point.x, -0.08, bridgeMidSample.point.z);
+  riverMesh.position.set(bridgeMidSample.point.x, riverY, bridgeMidSample.point.z);
   riverMesh.receiveShadow = true;
   rootGroup.add(riverMesh);
 
-  // --- 3. ROAD RIBBON, 3D BLACK-WHITE CURBS, SIDEWALKS & SLOPED VERGE ---
+  // --- 3. ROAD RIBBON, 3D BLACK-WHITE CURBS, SIDEWALKS & EMBANKMENT ---
+  // Safe vertex helper clamps inner-corner foldback so sharp turns never bow-tie or disappear!
   const buildRibbon = (
     offsetA: number,
     offsetB: number,
@@ -360,18 +469,41 @@ export function buildWorld(
     const pos: number[] = [];
     const uv: number[] = [];
     const idx: number[] = [];
+
+    const ptsA: THREE.Vector3[] = [];
+    const ptsB: THREE.Vector3[] = [];
     for (let i = 0; i <= SAMPLE_COUNT; i++) {
       const s = samples[i % SAMPLE_COUNT];
-      const p = s.point;
-      const r = s.right;
-      const vCoord = (i / SAMPLE_COUNT) * uvScaleV;
+      ptsA.push(new THREE.Vector3(s.point.x + s.right.x * offsetA, s.point.y + yA, s.point.z + s.right.z * offsetA));
+      ptsB.push(new THREE.Vector3(s.point.x + s.right.x * offsetB, s.point.y + yB, s.point.z + s.right.z * offsetB));
+    }
+
+    // Clamp inner-corner inversions where tight curve radius < ribbon offset width
+    for (let i = 0; i < SAMPLE_COUNT; i++) {
+      const s = samples[i];
+      const nextI = (i + 1) % SAMPLE_COUNT;
+      const dAx = ptsA[nextI].x - ptsA[i].x;
+      const dAz = ptsA[nextI].z - ptsA[i].z;
+      if (dAx * s.tangent.x + dAz * s.tangent.z < 0.02) {
+        ptsA[nextI].x = ptsA[i].x + s.tangent.x * 0.04;
+        ptsA[nextI].z = ptsA[i].z + s.tangent.z * 0.04;
+      }
+      const dBx = ptsB[nextI].x - ptsB[i].x;
+      const dBz = ptsB[nextI].z - ptsB[i].z;
+      if (dBx * s.tangent.x + dBz * s.tangent.z < 0.02) {
+        ptsB[nextI].x = ptsB[i].x + s.tangent.x * 0.04;
+        ptsB[nextI].z = ptsB[i].z + s.tangent.z * 0.04;
+      }
+    }
+    ptsA[SAMPLE_COUNT].copy(ptsA[0]);
+    ptsB[SAMPLE_COUNT].copy(ptsB[0]);
+
+    for (let i = 0; i <= SAMPLE_COUNT; i++) {
+      // Exact cumulative arc-length UV keeps lane stripes & curbs crisp around curves!
+      const vCoord = (arcLen[i] / totalArcLen) * uvScaleV;
       pos.push(
-        p.x + r.x * offsetA,
-        p.y + yA,
-        p.z + r.z * offsetA,
-        p.x + r.x * offsetB,
-        p.y + yB,
-        p.z + r.z * offsetB,
+        ptsA[i].x, ptsA[i].y, ptsA[i].z,
+        ptsB[i].x, ptsB[i].y, ptsB[i].z,
       );
       uv.push(0, vCoord, 1, vCoord);
       if (i < SAMPLE_COUNT) {
@@ -392,9 +524,9 @@ export function buildWorld(
   };
 
   // Proportional real-world UV scaling for Kota & AKAP!
-  const roadUvV = Math.max(80, Math.round(roadLength / 15));
-  const sidewalkUvV = Math.max(90, Math.round(roadLength / 9.5));
-  const curbUvV = Math.max(110, Math.round(roadLength / 4.2));
+  const roadUvV = Math.max(80, Math.round(totalArcLen / 15));
+  const sidewalkUvV = Math.max(90, Math.round(totalArcLen / 9.5));
+  const curbUvV = Math.max(110, Math.round(totalArcLen / 4.2));
 
   const roadMaterial = new THREE.MeshStandardMaterial({
     map: tex.roadMap,
@@ -422,50 +554,95 @@ export function buildWorld(
     roughness: 0.96,
   });
 
-  // Sloped green grass shoulder embankments (no ugly floating grey curtains!)
-  buildRibbon(-15.5, -11.4, -0.55, 0.02, vergeMaterial, sidewalkUvV);
-  buildRibbon(11.4, 15.5, 0.02, -0.55, vergeMaterial, sidewalkUvV);
+  // Generous sloped green grass embankments firmly anchored into sculpted terrain
+  buildRibbon(-16.2, -11.4, -1.65, 0.02, vergeMaterial, sidewalkUvV);
+  buildRibbon(11.4, 16.2, 0.02, -1.65, vergeMaterial, sidewalkUvV);
 
   // Sidewalks
-  buildRibbon(-11.4, -8.1, 0.14, 0.14, sidewalkMaterial, sidewalkUvV);
-  buildRibbon(8.1, 11.4, 0.14, 0.14, sidewalkMaterial, sidewalkUvV);
+  buildRibbon(-11.4, -8.1, SIDEWALK_Y, SIDEWALK_Y, sidewalkMaterial, sidewalkUvV);
+  buildRibbon(8.1, 11.4, SIDEWALK_Y, SIDEWALK_Y, sidewalkMaterial, sidewalkUvV);
 
   // Raised 3D painted black-and-white Indonesian road curbs
-  buildRibbon(-8.15, -7.8, 0.17, 0.17, curbMaterial, curbUvV);
-  buildRibbon(-7.8, -7.75, 0.17, 0.02, curbMaterial, curbUvV);
-  buildRibbon(7.75, 7.8, 0.02, 0.17, curbMaterial, curbUvV);
-  buildRibbon(7.8, 8.15, 0.17, 0.17, curbMaterial, curbUvV);
+  buildRibbon(-8.16, -7.8, SIDEWALK_Y + 0.03, SIDEWALK_Y + 0.03, curbMaterial, curbUvV);
+  buildRibbon(-7.8, -7.75, SIDEWALK_Y + 0.03, ROAD_DECK_Y - 0.01, curbMaterial, curbUvV);
+  buildRibbon(7.75, 7.8, ROAD_DECK_Y - 0.01, SIDEWALK_Y + 0.03, curbMaterial, curbUvV);
+  buildRibbon(7.8, 8.16, SIDEWALK_Y + 0.03, SIDEWALK_Y + 0.03, curbMaterial, curbUvV);
 
-  // Crisp main asphalt road deck
-  buildRibbon(-7.8, 7.8, 0.03, 0.03, roadMaterial, roadUvV);
+  // Crisp main asphalt road deck (single source of truth = ROAD_DECK_Y)
+  buildRibbon(-7.8, 7.8, ROAD_DECK_Y, ROAD_DECK_Y, roadMaterial, roadUvV);
 
-  // Subtle dark road sub-base skirt beneath bridge deck
+  // Solid concrete sub-base skirt beneath road deck & bridge
   const underDeckMat = new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.9 });
-  buildRibbon(-11.4, 11.4, -0.18, -0.18, underDeckMat, sidewalkUvV);
+  buildRibbon(-11.4, 11.4, -0.35, -0.35, underDeckMat, sidewalkUvV);
 
-  // --- 4. ICONIC RIAU BRIDGE (Jembatan Siak IV / Sungai Kampar) ---
+  // --- 4. ICONIC RIAU BRIDGE (Jembatan Siak IV / Sungai Kampar) & AKAP GUARDRAILS ---
   const bridgeMat = new THREE.MeshStandardMaterial({ color: '#b4aca0', roughness: 0.8 });
   const steelMat = new THREE.MeshStandardMaterial({ color: '#f5b700', roughness: 0.32, metalness: 0.52 });
   const cableMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.25, metalness: 0.68 });
+  const guardrailMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.36, metalness: 0.68 });
   const bStart = Math.floor(bU0 * SAMPLE_COUNT);
   const bEnd = Math.floor(bU1 * SAMPLE_COUNT);
   const bMid = Math.floor((bStart + bEnd) / 2);
 
-  for (let i = bStart; i <= bEnd; i += 3) {
+  for (let i = bStart; i <= bEnd; i += 2) {
     const s = samples[i % SAMPLE_COUNT];
+    const nextS = samples[(i + 2) % SAMPLE_COUNT];
+    const segLen = Math.hypot(nextS.point.x - s.point.x, nextS.point.z - s.point.z) + 0.35;
+    const midPt = s.point.clone().lerp(nextS.point, 0.5);
+    const pitch = -Math.atan(s.slope);
     for (const sideMul of [-1, 1]) {
-      const rx = s.point.x + s.right.x * sideMul * 10.8;
-      const rz = s.point.z + s.right.z * sideMul * 10.8;
-      const parapet = new THREE.Mesh(new THREE.BoxGeometry(0.62, 1.25, 8.2), bridgeMat);
-      parapet.position.set(rx, s.point.y + 0.6, rz);
-      parapet.rotation.y = s.yaw;
+      const rx = midPt.x + s.right.x * sideMul * 10.95;
+      const rz = midPt.z + s.right.z * sideMul * 10.95;
+      const parapet = new THREE.Mesh(new THREE.BoxGeometry(0.62, 1.35, segLen), bridgeMat);
+      parapet.position.set(rx, midPt.y + 0.65, rz);
+      parapet.rotation.order = 'YXZ';
+      parapet.rotation.set(pitch, s.yaw, 0);
       rootGroup.add(parapet);
     }
     if (i % 12 === 0 && i > bStart + 4 && i < bEnd - 4) {
-      const pier = new THREE.Mesh(new THREE.BoxGeometry(20.5, 11, 2.5), bridgeMat);
-      pier.position.set(s.point.x, s.point.y - 5.6, s.point.z);
+      const pier = new THREE.Mesh(new THREE.BoxGeometry(20.5, 18, 2.6), bridgeMat);
+      pier.position.set(s.point.x, s.point.y - 9.0, s.point.z);
       pier.rotation.y = s.yaw;
       rootGroup.add(pier);
+    }
+  }
+
+  // Sleek steel W-beam highway guardrails along elevated AKAP stretches
+  if (route.mode === 'akap') {
+    const postGeo = new THREE.BoxGeometry(0.14, 0.95, 0.14);
+    for (let i = 0; i < SAMPLE_COUNT; i += 6) {
+      const u = i / SAMPLE_COUNT;
+      if (isOnBridge(u)) continue;
+      const nearPoi = route.pois.some((p) => {
+        const d = Math.abs(p.u - u);
+        return d < 0.05 || d > 0.95;
+      });
+      if (nearPoi) continue;
+      const s = samples[i];
+      if (s.point.y < 1.35) continue;
+      const nextS = samples[(i + 6) % SAMPLE_COUNT];
+      const segLen = Math.hypot(nextS.point.x - s.point.x, nextS.point.z - s.point.z) + 0.15;
+      const midPt = s.point.clone().lerp(nextS.point, 0.5);
+      const pitch = -Math.atan(s.slope);
+      for (const sideMul of [-1, 1]) {
+        const rail = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.24, segLen), guardrailMat);
+        rail.position.set(
+          midPt.x + s.right.x * sideMul * 11.2,
+          midPt.y + 0.68,
+          midPt.z + s.right.z * sideMul * 11.2,
+        );
+        rail.rotation.order = 'YXZ';
+        rail.rotation.set(pitch, s.yaw, 0);
+        rootGroup.add(rail);
+        const post = new THREE.Mesh(postGeo, bridgeMat);
+        post.position.set(
+          s.point.x + s.right.x * sideMul * 11.25,
+          s.point.y + 0.35,
+          s.point.z + s.right.z * sideMul * 11.25,
+        );
+        post.rotation.y = s.yaw;
+        rootGroup.add(post);
+      }
     }
   }
   const pylonS = samples[bMid % SAMPLE_COUNT];
@@ -574,12 +751,13 @@ export function buildWorld(
       const bz = s.point.z + s.right.z * sideMul * offsetDist;
       if (findClosest(bx, bz).distSq < 280) continue;
 
-      const baseY = Math.max(-0.32, s.point.y - 0.65);
+      const terrainY = getTerrainY(bx, bz);
+      const baseY = terrainY;
       const isTree = route.mode === 'akap' ? i % 3 !== 0 : i % 4 === 0;
       if (isTree) {
         const sc = 0.92 + (i % 4) * 0.13;
-        if (route.mode === 'akap' || i % 2 === 0) palmTransforms.push({ x: bx, y: baseY, z: bz, s: sc });
-        else shadeTransforms.push({ x: bx, y: baseY, z: bz, s: sc });
+        if (route.mode === 'akap' || i % 2 === 0) palmTransforms.push({ x: bx, y: baseY - 0.15, z: bz, s: sc });
+        else shadeTransforms.push({ x: bx, y: baseY - 0.15, z: bz, s: sc });
         continue;
       }
 
@@ -589,12 +767,12 @@ export function buildWorld(
       const h = route.mode === 'kota' ? 9.5 + ((i * 13) % 13) : 6.8 + ((i * 7) % 5);
 
       const g = new THREE.Group();
-      g.position.set(bx, baseY, bz);
+      g.position.set(bx, Math.max(baseY, s.point.y - 0.35), bz);
       g.rotation.y = s.yaw;
 
-      // Ground concrete plinth foundation
-      const plinth = new THREE.Mesh(new THREE.BoxGeometry(w + 0.6, 0.8, d + 0.6), plinthMat);
-      plinth.position.y = 0.4;
+      // Deep concrete plinth foundation extending into terrain so buildings never float
+      const plinth = new THREE.Mesh(new THREE.BoxGeometry(w + 0.6, 3.2, d + 0.6), plinthMat);
+      plinth.position.y = -0.8;
       g.add(plinth);
 
       // Main building body
@@ -682,22 +860,21 @@ export function buildWorld(
     bg.position.set(startX, baseY, startZ);
     bg.rotation.y = branchYaw;
 
-    // Gentle apron ramp bridging main asphalt (y=0.03) over curb/sidewalk to flat side road (y=0.145)
+    // Gentle apron bridging main sidewalk (y=SIDEWALK_Y) cleanly to flat side road (zero lip/poke!)
     const apron = new THREE.Mesh(
-      new THREE.BoxGeometry(branchW + 1.4, 0.08, 3.8),
+      new THREE.BoxGeometry(branchW + 1.2, 2.8, 3.8),
       isAlley ? alleyConcreteMat : smallAsphaltMat,
     );
-    apron.position.set(0, 0.115, 1.8);
-    apron.rotation.x = -0.025;
+    apron.position.set(0, SIDEWALK_Y - 1.4, 1.85);
     apron.receiveShadow = true;
     bg.add(apron);
 
-    // Main branching road / gang slab
+    // Main branching road / gang slab with solid embankment reaching deep into terrain
     const slab = new THREE.Mesh(
-      new THREE.BoxGeometry(branchW, 0.12, branchLen),
+      new THREE.BoxGeometry(branchW, 3.2, branchLen),
       isAlley ? alleyConcreteMat : smallAsphaltMat,
     );
-    slab.position.set(0, 0.088, 3.6 + branchLen * 0.5);
+    slab.position.set(0, SIDEWALK_Y - 1.6, 3.6 + branchLen * 0.5);
     slab.receiveShadow = true;
     bg.add(slab);
 
@@ -705,21 +882,21 @@ export function buildWorld(
       // Narrow concrete sidewalks & dashed center stripe for jalan kecil
       for (const sx of [-1, 1]) {
         const sw = new THREE.Mesh(
-          new THREE.BoxGeometry(1.5, 0.16, branchLen),
+          new THREE.BoxGeometry(1.5, 3.28, branchLen),
           sidewalkMaterial,
         );
-        sw.position.set(sx * (branchW * 0.5 + 0.75), 0.11, 3.6 + branchLen * 0.5);
+        sw.position.set(sx * (branchW * 0.5 + 0.75), SIDEWALK_Y - 1.56, 3.6 + branchLen * 0.5);
         sw.receiveShadow = true;
         bg.add(sw);
       }
       for (let dz = 6.5; dz < branchLen + 1; dz += 6.2) {
         const dash = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.02, 2.8), laneDashMat);
-        dash.position.set(0, 0.155, dz);
+        dash.position.set(0, SIDEWALK_Y + 0.015, dz);
         bg.add(dash);
       }
       // Subtle intersection white stop line
       const stopLine = new THREE.Mesh(new THREE.BoxGeometry(branchW - 0.8, 0.025, 0.35), laneDashMat);
-      stopLine.position.set(0, 0.155, 4.1);
+      stopLine.position.set(0, SIDEWALK_Y + 0.015, 4.1);
       bg.add(stopLine);
     }
 
@@ -1027,7 +1204,7 @@ export function buildWorld(
       if (tooCloseOther) continue;
 
       const obj = spec.build();
-      obj.position.set(lx, Math.max(-0.28, s.point.y - 0.5), lz);
+      obj.position.set(lx, Math.max(getTerrainY(lx, lz) - 0.1, s.point.y - 0.45), lz);
       obj.rotation.y = s.yaw + (sideMul > 0 ? Math.PI : 0);
       rootGroup.add(obj);
       registerStream(obj, lx, lz, 420);
@@ -1045,8 +1222,9 @@ export function buildWorld(
     const tz = Math.sin(a) * rad;
     if (findClosest(tx, tz).distSq < 900) continue;
     const sc = 1.15 + (i % 4) * 0.18;
-    if (i % 2 === 0) palmTransforms.push({ x: tx, y: -0.32, z: tz, s: sc });
-    else shadeTransforms.push({ x: tx, y: -0.32, z: tz, s: sc });
+    const ty = getTerrainY(tx, tz) - 0.12;
+    if (i % 2 === 0) palmTransforms.push({ x: tx, y: ty, z: tz, s: sc });
+    else shadeTransforms.push({ x: tx, y: ty, z: tz, s: sc });
   }
 
   const trunkMat = new THREE.MeshStandardMaterial({ color: '#5b4032', roughness: 0.92 });
@@ -1408,10 +1586,13 @@ export function buildWorld(
     const s = sampleAt(u);
     const g = new THREE.Group();
     g.position.copy(s.point);
-    g.rotation.y = s.yaw;
+    g.rotation.order = 'YXZ';
+    g.rotation.set(0, s.yaw, 0);
+    const zebraPitch = -Math.atan(s.slope);
     for (let x = -6.2; x <= 6.2; x += 2.05) {
-      const zStripe = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.04, 3.6), zebraMat);
-      zStripe.position.set(x, 0.06, 3.4);
+      const zStripe = new THREE.Mesh(new THREE.BoxGeometry(1.05, 0.025, 3.6), zebraMat);
+      zStripe.position.set(x, ROAD_DECK_Y + 0.025 + s.slope * 3.4, 3.4);
+      zStripe.rotation.x = zebraPitch;
       g.add(zStripe);
     }
     const post = new THREE.Mesh(new THREE.BoxGeometry(0.32, 6.4, 0.32), poleMat);
@@ -1469,6 +1650,7 @@ export function buildWorld(
     moonDisc,
     sampleAt,
     findClosest,
+    getTerrainY,
     isOnBridge,
     updateStreaming(playerX: number, playerZ: number) {
       for (let i = 0; i < streamItems.length; i++) {

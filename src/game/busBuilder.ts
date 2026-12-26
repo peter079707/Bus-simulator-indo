@@ -21,6 +21,7 @@ export interface BuiltBus {
   wiperR: THREE.Group;
   wheels: BusWheel[];
   headlightMeshes: THREE.Mesh[];
+  parkingLightMeshes: THREE.Mesh[];
   brakeMeshes: THREE.Mesh[];
   leftBlinkers: THREE.Mesh[];
   rightBlinkers: THREE.Mesh[];
@@ -31,6 +32,11 @@ export interface BuiltBus {
   spotLeft: THREE.SpotLight;
   spotRight: THREE.SpotLight;
   spotTarget: THREE.Object3D;
+  cabinLight: THREE.PointLight;
+  airBrakeLever: THREE.Group;
+  gearLever: THREE.Group;
+  gasPedalMesh: THREE.Mesh;
+  brakePedalMesh: THREE.Mesh;
   ledSignTex: THREE.CanvasTexture;
   paintMaterials: THREE.MeshPhysicalMaterial[];
   interiorMaterials: THREE.MeshStandardMaterial[];
@@ -192,18 +198,21 @@ export function buildBusModel(
   const interiorMaterials: THREE.MeshStandardMaterial[] = [seatMat];
   const rimMaterials: THREE.MeshStandardMaterial[] = [rimMat];
 
-  // Soft Ground Contact Shadow
+  // Soft Ground Contact Shadow (flush just above tire contact patch, zero z-fighting)
   const shadowPlane = new THREE.Mesh(
-    new THREE.PlaneGeometry(W + 1.5, L + 1.9),
+    new THREE.PlaneGeometry(W + 1.4, L + 1.7),
     new THREE.MeshBasicMaterial({
       map: contactShadowTex,
       transparent: true,
-      opacity: 0.6,
+      opacity: 0.58,
       depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
     }),
   );
   shadowPlane.rotation.x = -Math.PI / 2;
-  shadowPlane.position.set(0, 0.07, midZ);
+  shadowPlane.position.set(0, 0.02, midZ);
   root.add(shadowPlane);
 
   // --- 1. SCULPTED AERODYNAMIC LOWER HULL ---
@@ -417,8 +426,9 @@ export function buildBusModel(
   ledSign.position.set(0, isDouble ? 3.22 : lowerTop + glassH + 0.18, frontZ - 0.05);
   extGroup.add(ledSign);
 
-  // Headlights, DRL Eyebrows, Rear Full-Width LED Bar, Blinkers
+  // Headlights, DRL Eyebrows, Fog Lamps, Rear Full-Width LED Bar, Blinkers
   const headlightMeshes: THREE.Mesh[] = [];
+  const parkingLightMeshes: THREE.Mesh[] = [];
   const brakeMeshes: THREE.Mesh[] = [];
   const leftBlinkers: THREE.Mesh[] = [];
   const rightBlinkers: THREE.Mesh[] = [];
@@ -439,23 +449,25 @@ export function buildBusModel(
     extGroup.add(hl);
     headlightMeshes.push(hl);
 
-    // Crisp LED DRL eyebrow strip
+    // Crisp LED DRL / Parking eyebrow strip
     const drl = new THREE.Mesh(
       new THREE.BoxGeometry(0.54, 0.036, 0.06),
-      new THREE.MeshBasicMaterial({ color: '#f8fafc' }),
+      new THREE.MeshBasicMaterial({ color: '#94a3b8' }),
     );
     drl.position.set(sx * (W * 0.35), 1.06, frontZ + 0.12);
     drl.rotation.z = sx * 0.08;
     extGroup.add(drl);
+    parkingLightMeshes.push(drl);
 
     // Lower round fog lamp
     const fog = new THREE.Mesh(
       new THREE.CylinderGeometry(0.07, 0.07, 0.06, 12),
-      new THREE.MeshBasicMaterial({ color: '#fde68a' }),
+      new THREE.MeshBasicMaterial({ color: '#475569' }),
     );
     fog.rotation.x = Math.PI / 2;
     fog.position.set(sx * (W * 0.36), 0.62, frontZ + 0.11);
     extGroup.add(fog);
+    parkingLightMeshes.push(fog);
 
     const fBlink = new THREE.Mesh(
       new THREE.BoxGeometry(0.28, 0.075, 0.08),
@@ -603,6 +615,67 @@ export function buildBusModel(
   steeringWheel.add(rim, hubBoss, spokeH, spokeV);
   cabGroup.add(steeringWheel);
 
+  // Subtle recessed instrument cluster & wiper/light steering stalks inside cockpit
+  const clusterPanel = new THREE.Mesh(
+    new THREE.BoxGeometry(0.64, 0.2, 0.08),
+    new THREE.MeshBasicMaterial({ color: '#0c1a2a' }),
+  );
+  clusterPanel.position.set(0.62, 1.86, frontZ - 0.86);
+  clusterPanel.rotation.x = -0.32;
+  const clusterGlow = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.54, 0.13),
+    new THREE.MeshBasicMaterial({ color: '#38bdf8' }),
+  );
+  clusterGlow.position.set(0, 0, -0.042);
+  clusterGlow.rotation.y = Math.PI;
+  clusterPanel.add(clusterGlow);
+  cabGroup.add(clusterPanel);
+
+  // Animated 3D Air Brake (Parking) Lever on left side console
+  const airBrakeLever = new THREE.Group();
+  airBrakeLever.position.set(1.06, 1.78, frontZ - 1.02);
+  const abStem = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.024, 0.26, 8), chromeMat);
+  abStem.position.y = 0.13;
+  const abKnob = new THREE.Mesh(
+    new THREE.BoxGeometry(0.09, 0.055, 0.12),
+    new THREE.MeshStandardMaterial({ color: '#ef4444', roughness: 0.35 }),
+  );
+  abKnob.position.y = 0.27;
+  airBrakeLever.add(abStem, abKnob);
+  cabGroup.add(airBrakeLever);
+
+  // Animated 3D Gear Shifter Lever on inner console
+  const gearLever = new THREE.Group();
+  gearLever.position.set(0.18, 1.72, frontZ - 1.12);
+  const glStem = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.34, 8), chromeMat);
+  glStem.position.y = 0.17;
+  const glKnob = new THREE.Mesh(new THREE.SphereGeometry(0.048, 12, 10), glossBlackMat);
+  glKnob.position.y = 0.35;
+  gearLever.add(glStem, glKnob);
+  cabGroup.add(gearLever);
+
+  // Floor Gas & Air-Brake Pedals inside cabin (visibly tilt when pressed!)
+  const brakePedalMesh = new THREE.Mesh(
+    new THREE.BoxGeometry(0.13, 0.03, 0.22),
+    new THREE.MeshStandardMaterial({ color: '#b91c1c', roughness: 0.55 }),
+  );
+  brakePedalMesh.position.set(0.7, 1.02, frontZ - 1.14);
+  brakePedalMesh.rotation.x = 0.48;
+  cabGroup.add(brakePedalMesh);
+
+  const gasPedalMesh = new THREE.Mesh(
+    new THREE.BoxGeometry(0.1, 0.03, 0.28),
+    new THREE.MeshStandardMaterial({ color: '#15803d', roughness: 0.55 }),
+  );
+  gasPedalMesh.position.set(0.48, 1.03, frontZ - 1.14);
+  gasPedalMesh.rotation.x = 0.52;
+  cabGroup.add(gasPedalMesh);
+
+  // Cabin ceiling dome light (real PointLight toggled by user!)
+  const cabinLight = new THREE.PointLight('#ffe8b6', 0, 12, 1.6);
+  cabinLight.position.set(0, 2.95, frontZ - 2.0);
+  body.add(cabinLight);
+
   // Pantograph-style Wipers
   const makeWiper = (x: number) => {
     const wg = new THREE.Group();
@@ -676,6 +749,7 @@ export function buildBusModel(
     trailerRoot = new THREE.Group();
     trailerRoot.rotation.order = 'YXZ';
     trailerBody = new THREE.Group();
+    trailerBody.rotation.order = 'YXZ';
     trailerRoot.add(trailerBody);
 
     const tLower = new THREE.Mesh(
@@ -739,6 +813,7 @@ export function buildBusModel(
     wiperR,
     wheels,
     headlightMeshes,
+    parkingLightMeshes,
     brakeMeshes,
     leftBlinkers,
     rightBlinkers,
@@ -749,6 +824,11 @@ export function buildBusModel(
     spotLeft,
     spotRight,
     spotTarget,
+    cabinLight,
+    airBrakeLever,
+    gearLever,
+    gasPedalMesh,
+    brakePedalMesh,
     ledSignTex,
     paintMaterials,
     interiorMaterials,

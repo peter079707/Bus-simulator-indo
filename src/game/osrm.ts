@@ -1097,13 +1097,21 @@ function projectGeoToWorld(
   }
   const scale = targetRadius / maxExt;
 
+  // Normalize base elevation so every route hugs terrain naturally instead of floating high in the air
+  const rawElevs = waypoints.map((w) => w.elev);
+  const minElev = Math.min(...rawElevs);
+  const maxElev = Math.max(...rawElevs);
+  const elevSpan = Math.max(0.01, maxElev - minElev);
+  const targetMaxElev = Math.min(6.2, Math.max(2.6, elevSpan * 0.72 + 1.2));
+
   const out = raw.map((p, i) => {
     const t = (i / Math.max(1, raw.length)) * waypoints.length;
     const wi = Math.floor(t) % waypoints.length;
     const wn = (wi + 1) % waypoints.length;
     const frac = t - Math.floor(t);
     const smoothF = frac * frac * (3 - 2 * frac);
-    const elev = waypoints[wi].elev * (1 - smoothF) + waypoints[wn].elev * smoothF;
+    const rawElev = waypoints[wi].elev * (1 - smoothF) + waypoints[wn].elev * smoothF;
+    const elev = 0.25 + ((rawElev - minElev) / elevSpan) * targetMaxElev;
     return {
       x: p.x * scale,
       y: elev,
@@ -1111,19 +1119,19 @@ function projectGeoToWorld(
     };
   });
 
-  // Preserve sharper real OSRM bends (up to 112 vertices, 10m minimum spacing)
-  const maxPts = 112;
-  const minDistSq = 10 * 10;
+  // Resample up to 140 evenly spaced points for silky-smooth turns (minimum 12m spacing)
+  const maxPts = 140;
+  const minDistSq = 12 * 12;
   const step = Math.max(1, out.length / maxPts);
   const sampled: { x: number; y: number; z: number }[] = [];
   for (let i = 0; i < out.length; i += step) {
     const pt = out[Math.floor(i)];
     if (sampled.length === 0) {
-      sampled.push(pt);
+      sampled.push({ x: pt.x, y: pt.y, z: pt.z });
     } else {
       const prev = sampled[sampled.length - 1];
       if ((pt.x - prev.x) ** 2 + (pt.z - prev.z) ** 2 >= minDistSq) {
-        sampled.push(pt);
+        sampled.push({ x: pt.x, y: pt.y, z: pt.z });
       }
     }
   }
@@ -1134,6 +1142,95 @@ function projectGeoToWorld(
       sampled.pop();
     }
   }
+
+  const n = sampled.length;
+  if (n < 6) return sampled;
+
+  // 1) Multi-pass closed-loop Laplacian smoothing eliminates jagged OSRM kinks first
+  for (let pass = 0; pass < 5; pass++) {
+    const tmp = sampled.map((p) => ({ x: p.x, y: p.y, z: p.z }));
+    for (let i = 0; i < n; i++) {
+      const prev = tmp[(i - 1 + n) % n];
+      const cur = tmp[i];
+      const next = tmp[(i + 1) % n];
+      sampled[i].x = prev.x * 0.22 + cur.x * 0.56 + next.x * 0.22;
+      sampled[i].z = prev.z * 0.22 + cur.z * 0.56 + next.z * 0.22;
+      sampled[i].y = prev.y * 0.28 + cur.y * 0.44 + next.y * 0.28;
+    }
+  }
+
+  // 2) Separate self-overlapping out-and-back AKAP corridors AFTER smoothing so road ribbons NEVER overlap or hide cars!
+  const separateLoop = (minClear: number, passes: number) => {
+    const skipWindow = Math.max(4, Math.min(7, Math.floor(n * 0.08)));
+    for (let pass = 0; pass < passes; pass++) {
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+          const ringDiff = Math.min(j - i, n - (j - i));
+          if (ringDiff < skipWindow) continue;
+          const a = sampled[i];
+          const b = sampled[j];
+          const dx = b.x - a.x;
+          const dz = b.z - a.z;
+          const dSq = dx * dx + dz * dz;
+          if (dSq < minClear * minClear) {
+            const d = Math.sqrt(dSq);
+            let nx: number;
+            let nz: number;
+            if (d > 0.01) {
+              nx = dx / d;
+              nz = dz / d;
+            } else {
+              const prev = sampled[(i - 1 + n) % n];
+              const next = sampled[(i + 1) % n];
+              const tx = next.x - prev.x;
+              const tz = next.z - prev.z;
+              const tLen = Math.hypot(tx, tz) || 1;
+              nx = -tz / tLen;
+              nz = tx / tLen;
+            }
+            const push = (minClear - d) * 0.52;
+            a.x -= nx * push;
+            a.z -= nz * push;
+            b.x += nx * push;
+            b.z += nz * push;
+          }
+        }
+      }
+    }
+  };
+  separateLoop(42, 18);
+
+  // 3) Gentle finishing smooth pass + strict final separation guarantee (zero bow-ties & zero overlapping roads!)
+  for (let pass = 0; pass < 2; pass++) {
+    const tmp = sampled.map((p) => ({ x: p.x, y: p.y, z: p.z }));
+    for (let i = 0; i < n; i++) {
+      const prev = tmp[(i - 1 + n) % n];
+      const cur = tmp[i];
+      const next = tmp[(i + 1) % n];
+      sampled[i].x = prev.x * 0.18 + cur.x * 0.64 + next.x * 0.18;
+      sampled[i].z = prev.z * 0.18 + cur.z * 0.64 + next.z * 0.18;
+      sampled[i].y = prev.y * 0.25 + cur.y * 0.5 + next.y * 0.25;
+    }
+  }
+  separateLoop(36, 10);
+
+  // 4) Clamp longitudinal elevation gradient across the closed loop (max 5.5% smooth highway grade)
+  const maxGrade = 0.055;
+  for (let pass = 0; pass < 6; pass++) {
+    for (let i = 0; i < n; i++) {
+      const a = sampled[i];
+      const b = sampled[(i + 1) % n];
+      const horiz = Math.hypot(b.x - a.x, b.z - a.z);
+      const maxDy = horiz * maxGrade;
+      const dy = b.y - a.y;
+      if (Math.abs(dy) > maxDy) {
+        const adjust = (Math.abs(dy) - maxDy) * 0.5 * Math.sign(dy);
+        a.y += adjust;
+        b.y -= adjust;
+      }
+    }
+  }
+
   return sampled;
 }
 

@@ -22,15 +22,18 @@ import {
   type GpsMapData,
   type HornMode,
   type HudSnapshot,
+  type LightMode,
   type MissionMode,
   type NavAction,
+  type RetarderLevel,
   type SaveData,
   type SteerControlMode,
   type TimePreset,
   type TrafficDensityMode,
   type WeatherType,
+  type WiperMode,
 } from './types';
-import { buildWorld, type BuiltWorld, type PoiNode } from './world';
+import { buildWorld, ROAD_DECK_Y, SIDEWALK_Y, type BuiltWorld, type PoiNode } from './world';
 
 const TRAFFIC_COUNTS: Record<TrafficDensityMode, number> = {
   sepi: 6,
@@ -54,7 +57,11 @@ interface TrafficCar {
   blinkerL: THREE.Mesh;
   blinkerR: THREE.Mesh;
   wheels: THREE.Object3D[];
+  wheelRadius: number;
+  smoothYaw: number;
   smoothPitch: number;
+  latVel: number;
+  stoppedTime: number;
   damageTimer: number;
   passCooldown: number;
 }
@@ -179,6 +186,16 @@ export class TrayekEropaEngine {
   private wheelSteerInput = 0; // -1..1 from draggable on-screen steering wheel
   private bodyRoll = 0;
   private bodyPitch = 0;
+  private bodyRollVel = 0;
+  private bodyPitchVel = 0;
+  private suspY = 0;
+  private suspVelY = 0;
+  private smoothAccel = 0;
+  private smoothLatAccel = 0;
+  private lastRoadPitch = 0;
+  private lastOnBridge = false;
+  private lastCornerY = [0, 0, 0, 0];
+  private cornerReady = false;
   private kneelY = 0;
   private rpmRatio = 0;
   private manualGear = false;
@@ -193,6 +210,7 @@ export class TrayekEropaEngine {
   private braking = false;
   private brakeApplied = false;
   private retarder = false;
+  private retarderLevel: RetarderLevel = 0;
   private doorsOpen = false;
   private doorSlide = 0;
   private blinker: BlinkerState = 'off';
@@ -201,11 +219,18 @@ export class TrayekEropaEngine {
   private blinkerArmed = false;
   private blinkerTurnedAccum = 0;
   private damageSmokeAccum = 0;
-  private headlightsManual = false;
+  private lightMode: LightMode = 'off';
   private headlightsActive = false;
+  private highBeamFlash = false;
+  private cabinLight = false;
   private wipersOn = false;
+  private wiperMode: WiperMode = 'off';
   private wiperPhase = 0;
+  private wiperPauseTimer = 0;
   private wiperLastSide = 1;
+  private gasPedal = 0;
+  private brakePedal = 0;
+  private brakePeakPress = 0;
   private hornActive = false;
   private isRegen = false;
   private currentSlope = 0;
@@ -504,13 +529,58 @@ export class TrayekEropaEngine {
     this.switchRoute(mode === 'akap' ? 'akap-kampar' : 'pku-sudirman');
   }
 
+  private clearTrafficNearBus(safeDistM = 48): void {
+    if (!this.world || this.cars.length === 0) return;
+    const L = Math.max(100, this.world.roadLength);
+    const busC = this.world.findClosest(this.pos.x, this.pos.z);
+    let pushFwdIdx = 0;
+    let pushBwdIdx = 0;
+    for (const c of this.cars) {
+      const fwd = ((((c.u - busC.sample.u) % 1) + 1) % 1) * L;
+      const bwd = L - fwd;
+      const dist = Math.min(fwd, bwd);
+      if (dist < safeDistM) {
+        // Stagger cleared cars along their lane so they never stack on each other
+        const offsetM = c.dir > 0 ? 58 + pushFwdIdx++ * 26 : -(58 + pushBwdIdx++ * 26);
+        c.u = (((busC.sample.u + offsetM / L) % 1) + 1) % 1;
+        c.laneOff = c.baseLane;
+        c.targetLane = c.baseLane;
+        c.latVel = 0;
+        c.speed = Math.min(c.speed, 4.0);
+        c.stoppedTime = 0;
+        c.damageTimer = 0;
+        const s = this.world.sampleAt(c.u);
+        c.smoothYaw = s.yaw + (c.dir < 0 ? Math.PI : 0);
+        c.smoothPitch = -Math.atan(s.slope * c.dir);
+      }
+    }
+  }
+
   private placeBusAtPool(): void {
     const startSample = this.world.sampleAt(0.015);
     this.pos.copy(startSample.point).addScaledVector(startSample.right, 4.0);
+    this.pos.y = startSample.point.y + ROAD_DECK_Y;
     this.heading = startSample.yaw;
     this.trailerHeading = startSample.yaw;
+    this.roadPitch = -Math.atan(startSample.slope);
     this.speed = 0;
     this.steerAngle = 0;
+    this.resetSuspension();
+    this.clearTrafficNearBus(52);
+  }
+
+  private resetSuspension(): void {
+    this.bodyRoll = 0;
+    this.bodyPitch = 0;
+    this.bodyRollVel = 0;
+    this.bodyPitchVel = 0;
+    this.suspY = 0;
+    this.suspVelY = 0;
+    this.smoothAccel = 0;
+    this.smoothLatAccel = 0;
+    this.lastRoadPitch = this.roadPitch;
+    this.lastOnBridge = false;
+    this.cornerReady = false;
   }
 
   public setMiniMapCanvas(el: HTMLCanvasElement | null): void {
@@ -862,26 +932,29 @@ export class TrayekEropaEngine {
           opacity: 0.56,
           depthWrite: false,
           polygonOffset: true,
-          polygonOffsetFactor: -2,
-          polygonOffsetUnits: -2,
+          polygonOffsetFactor: -3,
+          polygonOffsetUnits: -3,
         }),
       );
       shadowQuad.rotation.x = -Math.PI / 2;
-      shadowQuad.position.set(0, 0.012, isTruck ? -0.1 : 0);
+      shadowQuad.position.set(0, 0.02, isTruck ? -0.1 : 0);
       g.add(shadowQuad);
 
       const dir: 1 | -1 = i % 2 === 0 ? 1 : -1;
       const baseLane = dir * 3.85;
+      const initU = ((i + 0.35) / count) % 1;
+      const initS = this.world.sampleAt(initU);
+      const wheelRadius = 0.36 * (isTruck ? 1.08 : isVan ? 1.0 : 0.96);
       this.scene.add(g);
       this.cars.push({
         group: g,
         dir,
-        u: ((i + 0.35) / count) % 1,
+        u: initU,
         baseLane,
         laneOff: baseLane,
         targetLane: baseLane,
-        speed: isTruck ? 6.5 : 8,
-        maxSpeed: (isTruck ? 7.2 : 8.8) + (i % 4) * 1.35,
+        speed: isTruck ? 6.8 : 8.5,
+        maxSpeed: (isTruck ? 7.6 : 9.6) + (i % 3) * 0.9,
         length: vLen,
         active: true,
         headlights,
@@ -889,7 +962,11 @@ export class TrayekEropaEngine {
         blinkerL,
         blinkerR,
         wheels,
-        smoothPitch: 0,
+        wheelRadius,
+        smoothYaw: initS.yaw + (dir < 0 ? Math.PI : 0),
+        smoothPitch: -Math.atan(initS.slope * dir),
+        latVel: 0,
+        stoppedTime: 0,
         damageTimer: 0,
         passCooldown: 0,
       });
@@ -899,18 +976,25 @@ export class TrayekEropaEngine {
 
   private applyTrafficDensity(): void {
     const target = TRAFFIC_COUNTS[this.trafficMode];
-    // Evenly pick indices across the 34-car ring so sparse traffic spreads smoothly around the map
+    // Evenly pick indices across the 34-car ring so traffic spreads cleanly around the loop
     const step = this.cars.length / Math.max(1, target);
     const activeSet = new Set<number>();
     for (let k = 0; k < target; k++) {
       activeSet.add(Math.floor(k * step) % this.cars.length);
     }
     this.cars.forEach((c, idx) => {
+      const wasActive = c.active;
       c.active = activeSet.has(idx);
       c.group.visible = c.active;
-      if (!c.active) {
+      if (!c.active || !wasActive) {
         c.laneOff = c.baseLane;
         c.targetLane = c.baseLane;
+        c.latVel = 0;
+        c.stoppedTime = 0;
+        c.passCooldown = 1.5;
+        const s = this.world.sampleAt(c.u);
+        c.smoothYaw = s.yaw + (c.dir < 0 ? Math.PI : 0);
+        c.smoothPitch = -Math.atan(s.slope * c.dir);
       }
     });
   }
@@ -1059,6 +1143,7 @@ export class TrayekEropaEngine {
     this.mode = 'playing';
     this.previewBusId = null;
     this.spawnBus(this.save.activeBusId);
+    this.clearTrafficNearBus(52);
     this.audio.unlock();
     this.navVoice.unlock();
     if (fromTitle) {
@@ -1415,10 +1500,18 @@ export class TrayekEropaEngine {
     }
   }
 
-  public toggleRetarder(): void {
+  public setRetarderLevel(lvl: RetarderLevel): void {
     this.audio.unlock();
-    this.retarder = !this.retarder;
-    this.toast(`Retarder ${this.retarder ? 'Aktif' : 'Nonaktif'}`, 'info');
+    this.retarderLevel = lvl;
+    this.retarder = lvl > 0;
+    this.audio.playSwitchClick(lvl > 0);
+    this.toast(lvl === 0 ? 'Retarder Nonaktif' : `Retarder Tahap ${lvl}/3`, 'info');
+    this.emitHud();
+  }
+
+  public toggleRetarder(): void {
+    const next = ((this.retarderLevel + 1) % 4) as RetarderLevel;
+    this.setRetarderLevel(next);
   }
 
   public cycleCamera(): void {
@@ -1524,17 +1617,60 @@ export class TrayekEropaEngine {
     if (this.blinker !== 'off') this.audio.playBlinkerClick(true);
   }
 
-  public toggleHeadlights(): void {
+  public setLightMode(mode: LightMode): void {
     this.audio.unlock();
-    this.headlightsManual = !this.headlightsManual;
+    this.lightMode = mode;
     this.save.preferences.autoHeadlights = false;
-    this.toast(`Lampu ${this.headlightsManual ? 'Menyala' : 'Mati'}`, 'info');
+    this.audio.playSwitchClick(mode !== 'off');
+    const labels: Record<LightMode, string> = {
+      off: 'Lampu Utama: MATI',
+      parking: 'Lampu Senja / Kota',
+      low: 'Lampu Dekat (Low Beam)',
+      high: 'Lampu Jauh (High Beam)',
+    };
+    this.toast(labels[mode], 'info');
+    this.emitHud();
+  }
+
+  public toggleHeadlights(): void {
+    const order: LightMode[] = ['off', 'parking', 'low', 'high'];
+    const curIdx = order.indexOf(this.lightMode);
+    this.setLightMode(order[(curIdx + 1) % order.length]);
+  }
+
+  public setHighBeamFlash(active: boolean): void {
+    if (active) this.audio.unlock();
+    this.highBeamFlash = active;
+  }
+
+  public toggleCabinLight(): void {
+    this.audio.unlock();
+    this.cabinLight = !this.cabinLight;
+    this.audio.playSwitchClick(this.cabinLight);
+    this.toast(`Lampu Kabin ${this.cabinLight ? 'Menyala' : 'Mati'}`, 'info');
+    this.emitHud();
+  }
+
+  public setWiperMode(mode: WiperMode): void {
+    this.audio.unlock();
+    this.wiperMode = mode;
+    this.wipersOn = mode !== 'off';
+    this.wiperPauseTimer = 0;
+    this.audio.playSwitchClick(this.wipersOn);
+    const labels: Record<WiperMode, string> = {
+      off: 'Wiper: MATI',
+      int: 'Wiper: Pelan (INT)',
+      low: 'Wiper: Sedang (LOW)',
+      high: 'Wiper: Cepat (HIGH)',
+    };
+    this.toast(labels[mode], 'info');
+    this.emitHud();
   }
 
   public toggleWipers(): void {
-    this.audio.unlock();
-    this.wipersOn = !this.wipersOn;
-    this.toast(`Wiper ${this.wipersOn ? 'Aktif' : 'Mati'}`, 'info');
+    const order: WiperMode[] = ['off', 'int', 'low', 'high'];
+    const curIdx = order.indexOf(this.wiperMode);
+    this.setWiperMode(order[(curIdx + 1) % order.length]);
   }
 
   public setHorn(active: boolean): void {
@@ -1631,13 +1767,12 @@ export class TrayekEropaEngine {
   public toggleAirBrake(): void {
     this.audio.unlock();
     this.airBrake = !this.airBrake;
+    this.audio.playAirBrakeLever(this.airBrake);
     if (this.airBrake) {
-      this.audio.playAirHiss(0.16);
-      this.airPressure = Math.max(12, this.airPressure - 5);
-      this.toast('Rem Angin AKTIF — bus ditahan halus & aman', 'info');
+      this.airPressure = Math.max(12, this.airPressure - 4.5);
+      this.toast('Tuas Rem Angin DITARIK — bus terkunci aman', 'info');
     } else {
-      this.audio.playAirHiss(0.09);
-      this.toast('Rem Angin dilepas — siap jalan', 'success');
+      this.toast('Tuas Rem Angin DILEPAS — siap jalan', 'success');
     }
     this.emitHud();
   }
@@ -1729,10 +1864,14 @@ export class TrayekEropaEngine {
   public resetBusOnRoad(): void {
     const { sample } = this.world.findClosest(this.pos.x, this.pos.z);
     this.pos.copy(sample.point).addScaledVector(sample.right, 4.0);
+    this.pos.y = sample.point.y + ROAD_DECK_Y;
     this.heading = sample.yaw;
     this.trailerHeading = sample.yaw;
+    this.roadPitch = -Math.atan(sample.slope);
     this.speed = 0;
     this.steerAngle = 0;
+    this.resetSuspension();
+    this.clearTrafficNearBus(48);
     this.toast('Bus dikembalikan ke jalur', 'info');
   }
 
@@ -1788,6 +1927,8 @@ export class TrayekEropaEngine {
     else if (k === 'x') this.setBlinker('right');
     else if (k === 'b') this.setBlinker('hazard');
     else if (k === 'l') this.toggleHeadlights();
+    else if (k === 'j') this.setHighBeamFlash(true);
+    else if (k === 'i') this.toggleCabinLight();
     else if (k === 'v') this.toggleWipers();
     else if (k === 'h') this.setHorn(true);
     else if (k === 'm') this.toggleManualGear();
@@ -1804,12 +1945,14 @@ export class TrayekEropaEngine {
     const k = e.key.toLowerCase();
     this.keys[k] = false;
     if (k === 'h') this.setHorn(false);
+    else if (k === 'j') this.setHighBeamFlash(false);
   };
 
   private handleBlur = () => {
     this.keys = {};
     this.touch = { left: false, right: false, gas: false, brake: false };
     this.wheelSteerInput = 0;
+    this.highBeamFlash = false;
     this.camPointers.clear();
     this.camPinchDist = 0;
     this.renderer.domElement.style.cursor = 'grab';
@@ -2001,10 +2144,9 @@ export class TrayekEropaEngine {
     this.ambientLight.intensity = 0.18 + nightFactor * 0.24;
 
     if (this.save.preferences.autoHeadlights) {
-      this.headlightsActive = nightFactor > 0.35 || isWet || isFog;
-    } else {
-      this.headlightsActive = this.headlightsManual;
+      this.lightMode = nightFactor > 0.35 || isWet || isFog ? 'low' : 'off';
     }
+    this.headlightsActive = this.lightMode === 'low' || this.lightMode === 'high' || this.highBeamFlash;
 
     const lampOn = nightFactor > 0.35 || isWet || isFog;
     this.world.lampMaterials.forEach((m) => m.color.set(lampOn ? '#ffde99' : '#64748b'));
@@ -2058,11 +2200,21 @@ export class TrayekEropaEngine {
       0.62,
     );
     this.trailerHeading = this.heading - clampedDiff;
-    this.trailerPos.set(hx, this.pos.y, hz);
+    const rearDist = Math.max(2.0, this.bus.spec.trailerLength - 1.8);
+    const tax = hx - Math.sin(this.trailerHeading) * rearDist;
+    const taz = hz - Math.cos(this.trailerHeading) * rearDist;
+    const hitchG = this.world.findClosest(hx, hz);
+    const axleG = this.world.findClosest(tax, taz);
+    const hitchY = hitchG.distSq <= 115 ? hitchG.sample.point.y + ROAD_DECK_Y : this.world.getTerrainY(hx, hz) + 0.03;
+    const axleY = axleG.distSq <= 115 ? axleG.sample.point.y + ROAD_DECK_Y : this.world.getTerrainY(tax, taz) + 0.03;
+    const trailerPitch = -Math.atan2(hitchY - axleY, rearDist);
+    this.trailerPos.set(hx, hitchY, hz);
     this.bus.trailerRoot.position.copy(this.trailerPos);
-    this.bus.trailerRoot.rotation.set(this.roadPitch * 0.85, this.trailerHeading, this.bodyRoll * 0.35);
-    this.bus.bellows.position.set(hx, this.pos.y + this.kneelY, hz);
-    this.bus.bellows.rotation.set(this.roadPitch, this.heading - clampedDiff * 0.5, this.bodyRoll * 0.5);
+    this.bus.trailerRoot.rotation.order = 'YXZ';
+    this.bus.trailerRoot.rotation.set(trailerPitch, this.trailerHeading, this.bodyRoll * 0.35);
+    this.bus.bellows.position.set(hx, hitchY + this.kneelY, hz);
+    this.bus.bellows.rotation.order = 'YXZ';
+    this.bus.bellows.rotation.set((this.roadPitch + trailerPitch) * 0.5, this.heading - clampedDiff * 0.5, this.bodyRoll * 0.5);
     this.bus.trailerWheels?.forEach((w) => (w.spin.rotation.x += (this.speed * dt) / 0.53));
   }
 
@@ -2232,46 +2384,228 @@ export class TrayekEropaEngine {
       }
     });
 
-    const trafficSpeedScale = this.trafficMode === 'padat' ? 0.68 : this.trafficMode === 'sepi' ? 1.15 : 1.0;
-    const weatherSpeedScale = this.weather === 'storm' ? 0.72 : this.weather === 'fog' ? 0.76 : this.weather === 'rain' ? 0.85 : 1.0;
+    const trafficSpeedScale = this.trafficMode === 'padat' ? 0.78 : this.trafficMode === 'sepi' ? 1.12 : 1.0;
+    const weatherSpeedScale = this.weather === 'storm' ? 0.72 : this.weather === 'fog' ? 0.78 : this.weather === 'rain' ? 0.86 : 1.0;
 
-    for (const c of this.cars) {
+    // Sample full bus footprint in spline coordinates (rear, mid, front + trailer if articulated!)
+    const busSampleOffsets = [-this.bus.spec.length * 0.35, this.bus.midOffsetZ, this.bus.frontOffsetZ - 0.35];
+    const busPts: { u: number; lat: number }[] = busSampleOffsets.map((off) => {
+      const hit = this.world.findClosest(this.pos.x + fx * off, this.pos.z + fz * off);
+      return { u: hit.sample.u, lat: hit.lateral };
+    });
+    if (this.bus.trailerRoot && this.bus.spec.trailerLength) {
+      const th = this.trailerHeading;
+      const tTail = this.bus.spec.trailerLength * 0.9;
+      const thit = this.world.findClosest(
+        this.trailerPos.x - Math.sin(th) * tTail,
+        this.trailerPos.z - Math.cos(th) * tTail,
+      );
+      busPts.push({ u: thit.sample.u, lat: thit.lateral });
+    }
+    const busClosest = this.world.findClosest(
+      this.pos.x + fx * this.bus.midOffsetZ,
+      this.pos.z + fz * this.bus.midOffsetZ,
+    );
+    const busAlignedDir = fx * busClosest.sample.tangent.x + fz * busClosest.sample.tangent.z >= 0 ? 1 : -1;
+    const busHalfW = this.bus.spec.width * 0.5;
+
+    // PHASE 1: Snapshot previous frame state so every car computes identical, order-independent IDM physics!
+    const snap = this.cars.map((c) => ({
+      active: c.active,
+      dir: c.dir,
+      u: c.u,
+      laneOff: c.laneOff,
+      speed: c.speed,
+      length: c.length,
+    }));
+
+    const carBrakingFlags: boolean[] = new Array(this.cars.length).fill(false);
+
+    const arcAhead = (fromU: number, toU: number, dir: 1 | -1) => ((((toU - fromU) * dir) % 1) + 1) % 1 * L;
+    const lerpAngleShort = (a: number, b: number, alpha: number) => {
+      const diff = Math.atan2(Math.sin(b - a), Math.cos(b - a));
+      return a + diff * alpha;
+    };
+
+    for (let i = 0; i < this.cars.length; i++) {
+      const c = this.cars[i];
       if (!c.active) continue;
       c.passCooldown = Math.max(0, c.passCooldown - dt);
+      c.damageTimer = Math.max(0, c.damageTimer - dt);
+
+      const vMax = c.maxSpeed * trafficSpeedScale * weatherSpeedScale;
+      const carHalfW = c.length > 5.5 ? 1.15 : 1.0;
+
+      // 1) Nearest leader vehicle ahead along the spline (zero false braking on curves!)
+      let bestGap = 9999;
+      let leaderSpeed = vMax;
+      for (let j = 0; j < snap.length; j++) {
+        if (j === i) continue;
+        const o = snap[j];
+        if (!o.active) continue;
+        const latDiff = Math.abs(o.laneOff - c.laneOff);
+        if (o.dir === c.dir && latDiff > 2.45) continue;
+        if (o.dir !== c.dir && latDiff > 2.8) continue;
+        const centerDist = arcAhead(c.u, o.u, c.dir);
+        const bumperGap = centerDist - (c.length + o.length) * 0.5;
+        if (bumperGap > -2.5 && bumperGap < bestGap) {
+          bestGap = Math.max(0.05, bumperGap);
+          leaderSpeed = o.dir === c.dir ? o.speed : -o.speed;
+        }
+      }
+
+      // 2) Full-body player bus detection (checks ALL bus corners + trailer!)
+      let busGap = 9999;
+      let busBlocking = false;
+      let busIntruding = false;
+      let busBeside = false;
+      let busInnerSide = false;
+      if (this.mode === 'playing') {
+        // Compute tightest longitudinal gap across ALL sampled bus points
+        let minAhead = 9999;
+        let latOverlap = false;
+        const carMinLat = c.laneOff - carHalfW - 0.85;
+        const carMaxLat = c.laneOff + carHalfW + 0.85;
+        const baseMinLat = c.baseLane - carHalfW - 1.1;
+        const baseMaxLat = c.baseLane + carHalfW + 1.1;
+
+        for (const bp of busPts) {
+          const bDist = arcAhead(c.u, bp.u, c.dir) - (c.length * 0.5 + 2.0);
+          const bSigned = bDist > L * 0.5 ? bDist - L : bDist;
+          const bpMin = bp.lat - busHalfW;
+          const bpMax = bp.lat + busHalfW;
+
+          if (bSigned > -10 && bSigned < 12 && bpMax >= baseMinLat - 1.2 && bpMin <= baseMaxLat + 1.2) {
+            busBeside = true;
+            if (bp.lat * c.dir < c.baseLane * c.dir) busInnerSide = true;
+          }
+          if (bDist > -3.5 && bDist < 90) {
+            minAhead = Math.min(minAhead, bDist);
+            if (bpMax >= carMinLat && bpMin <= carMaxLat) {
+              latOverlap = true;
+            }
+            if (bpMax >= baseMinLat && bpMin <= baseMaxLat && bDist < 55) {
+              busIntruding = true;
+              if (bp.lat * c.dir < c.baseLane * c.dir) busInnerSide = true;
+            }
+          }
+        }
+
+        if (minAhead < 90 && (latOverlap || (busIntruding && minAhead < 45))) {
+          busGap = Math.max(0.05, minAhead);
+          busBlocking = true;
+          const busRelSpeed =
+            busAlignedDir === c.dir ? this.speed : -Math.abs(this.speed);
+          if (busGap < bestGap) {
+            bestGap = busGap;
+            leaderSpeed = busRelSpeed;
+          }
+        }
+      }
+
+      // 3) Nearest red/amber traffic light ahead (smooth progressive braking from 40m away!)
+      for (const l of this.world.lights) {
+        if (!l.isRed && !l.isAmber) continue;
+        const m = arcAhead(c.u, l.u, c.dir);
+        const stopLineGap = m - (c.length * 0.5 + 4.8);
+        if (stopLineGap > -1.0 && stopLineGap < 40) {
+          if (l.isAmber && stopLineGap < 8.5 && c.speed > 5.0) continue;
+          const clampedGap = Math.max(0.05, stopLineGap);
+          if (clampedGap < bestGap) {
+            bestGap = clampedGap;
+            leaderSpeed = 0;
+          }
+        }
+      }
+
+      // 4) Strict lane discipline — NEVER cross centerline into oncoming traffic!
+      //    If player bus comes close on the inner/center side, courteously shift slightly toward OUTER asphalt shoulder
+      //    and hold position while alongside so cars never drift back into the side of the bus!
+      if (busInnerSide && ((busIntruding && busGap < 48) || busBeside)) {
+        // Stay safely inside asphalt edge (±7.8m -> car center at ±5.15m leaves ~1.5m to curb!)
+        c.targetLane = c.dir * 5.15;
+      } else {
+        c.targetLane = c.baseLane;
+      }
+
+      // Smooth capped lateral velocity (calm, courteous yield — zero erratic swerving!)
+      const prevLane = c.laneOff;
+      const laneErr = c.targetLane - c.laneOff;
+      const maxLatStep = 1.6 * dt;
+      c.laneOff += THREE.MathUtils.clamp(laneErr * 2.6 * dt, -maxLatStep, maxLatStep);
+      c.latVel = (c.laneOff - prevLane) / Math.max(0.001, dt);
+
+      // 5) Intelligent Driver Model (IDM) + courteous emergency brake around player bus!
+      let accel: number;
+      if (c.damageTimer > 0) {
+        accel = -c.speed * 5.0;
+      } else {
+        const s0 = busBlocking ? 7.2 : 5.2; // generous respectful buffer behind/in front of player bus!
+        const T = busBlocking ? 1.65 : 1.35;
+        const aMax = 2.0;
+        const bComf = busBlocking ? 3.8 : 2.6;
+        const freeTerm = 1 - Math.pow(Math.max(0, c.speed) / Math.max(0.5, vMax), 4);
+        let intTerm = 0;
+        if (bestGap < 120) {
+          const dV = c.speed - leaderSpeed;
+          const sStar = Math.max(s0, s0 + c.speed * T + (c.speed * dV) / (2 * Math.sqrt(aMax * bComf)));
+          intTerm = Math.pow(sStar / Math.max(0.35, bestGap), 2);
+        }
+        accel = THREE.MathUtils.clamp(aMax * (freeTerm - intTerm), busBlocking ? -10.5 : -5.5, aMax);
+      }
+
+      c.speed = THREE.MathUtils.clamp(c.speed + accel * dt, 0, vMax);
+
+      // Hard defensive shield: NEVER actively drive forward into the player bus!
+      if (busBlocking && busGap < 7.5 && leaderSpeed <= 0.6) {
+        c.speed = 0;
+      } else if (bestGap < 5.6 && leaderSpeed < 0.25 && c.speed < 0.45) {
+        c.speed = 0;
+      }
+
+      // Smooth forward clamp prevents creeping into any leader bumper or bus!
+      const safeBuffer = busBlocking ? 4.2 : 1.6;
+      const maxMove = bestGap < 25 ? Math.max(0, bestGap - safeBuffer) : 999;
+      const moveDist = Math.min(c.speed * dt, maxMove);
+      if (busBlocking && busGap <= safeBuffer + 0.5 && c.speed > 0.1) {
+        c.speed = Math.min(c.speed, Math.max(0, leaderSpeed));
+      } else if (moveDist < c.speed * dt * 0.5 && c.speed > 0.2) {
+        c.speed = Math.max(0, moveDist / Math.max(0.001, dt));
+      }
+      c.u = (((c.u + (c.dir * moveDist) / L) % 1) + 1) % 1;
+      carBrakingFlags[i] = c.damageTimer > 0 || accel < -0.9 || (c.speed < 0.35 && bestGap < 18);
+    }
+
+    // PHASE 2: Zero-lag transforms, smooth velocity-aligned yaw, flush road pitch, wheels & collision!
+    for (let i = 0; i < this.cars.length; i++) {
+      const c = this.cars[i];
+      if (!c.active) continue;
       const s = this.world.sampleAt(c.u);
-      const du = (c.length * 0.42) / L;
+      const du = (c.length * 0.33) / L;
       const sF = this.world.sampleAt(c.u + du * c.dir);
       const sR = this.world.sampleAt(c.u - du * c.dir);
-      const yaw = s.yaw + (c.dir < 0 ? Math.PI : 0);
-      const cx = Math.sin(yaw);
-      const cz = Math.cos(yaw);
+      const baseYaw = s.yaw + (c.dir < 0 ? Math.PI : 0);
+      // Exact physically aligned steering angle from lateral velocity vector!
+      const laneSteerYaw = THREE.MathUtils.clamp(-c.dir * Math.atan2(c.latVel, Math.max(3.5, c.speed)), -0.22, 0.22);
+      const desiredYaw = baseYaw + laneSteerYaw;
+      c.smoothYaw = lerpAngleShort(c.smoothYaw, desiredYaw, Math.min(1, dt * 11.5));
+
       const carX = s.point.x + s.right.x * c.laneOff;
       const carZ = s.point.z + s.right.z * c.laneOff;
-      const laneSteerYaw = THREE.MathUtils.clamp((c.targetLane - c.laneOff) * -0.095 * c.dir, -0.22, 0.22);
-      const targetPitch = -Math.atan2(sF.point.y - sR.point.y, c.length * 0.84);
-      c.smoothPitch = THREE.MathUtils.damp(c.smoothPitch, targetPitch, 10.0, dt);
-      const roadTopY = Math.max(s.point.y, (sF.point.y + sR.point.y) * 0.5) + 0.04;
+      const cx = Math.sin(c.smoothYaw);
+      const cz = Math.cos(c.smoothYaw);
+
+      const targetPitch = -Math.atan2(sF.point.y - sR.point.y, c.length * 0.66);
+      c.smoothPitch = Math.abs(targetPitch - c.smoothPitch) > 0.14
+        ? targetPitch
+        : THREE.MathUtils.damp(c.smoothPitch, targetPitch, 14.0, dt);
+      const roadTopY = Math.max(s.point.y, (sF.point.y + sR.point.y) * 0.5) + ROAD_DECK_Y + 0.015;
       c.group.position.set(carX, roadTopY, carZ);
       const dmgTilt = c.damageTimer > 0 ? Math.sin(c.damageTimer * 4.2) * 0.025 + 0.055 : 0;
-      c.group.rotation.set(c.smoothPitch, yaw + laneSteerYaw, dmgTilt);
+      c.group.rotation.order = 'YXZ';
+      c.group.rotation.set(c.smoothPitch, c.smoothYaw, dmgTilt);
 
-      const isAhead = (px: number, pz: number, dist: number, w: number) => {
-        const f = (px - carX) * cx + (pz - carZ) * cz;
-        const side = Math.abs((px - carX) * cz - (pz - carZ) * cx);
-        return f > 0 && f < dist && side < w;
-      };
-      const busBlocked = [0, 0.45, 0.85, 1].some((k) =>
-        isAhead(this.pos.x + fx * this.bus.frontOffsetZ * k, this.pos.z + fz * this.bus.frontOffsetZ * k, 12.5, 2.6),
-      );
-      const carBlocked = this.cars.some(
-        (o) => o.active && o !== c && isAhead(o.group.position.x, o.group.position.z, c.length * 0.5 + 8.5, 2.2),
-      );
-      const redStop = this.world.lights.some((l) => {
-        const m = ((((l.u - c.u) * c.dir) % 1) + 1) % 1 * L;
-        return l.isRed && m > 3.5 && m < 10.5;
-      });
-
-      c.damageTimer = Math.max(0, c.damageTimer - dt);
+      // Smoke plume when damaged
       if (c.damageTimer > 0 && Math.random() < dt * 7.5) {
         this.spawnPuff(
           carX + cx * (c.length * 0.34),
@@ -2280,50 +2614,12 @@ export class TrayekEropaEngine {
           (Math.random() - 0.5) * 0.55,
           1.15 + Math.random() * 0.55,
           (Math.random() - 0.5) * 0.55,
-          c.damageTimer > 5 ? '#334155' : '#94a3b8',
+          c.damageTimer > 3.2 ? '#334155' : '#94a3b8',
           0.95,
           0.55,
           2.2,
           0.42,
         );
-      }
-
-      const targetMax = c.maxSpeed * trafficSpeedScale * weatherSpeedScale * (c.damageTimer > 0 ? 0.0 : 1.0);
-      if (c.damageTimer <= 0 && busBlocked && !redStop && c.passCooldown <= 0 && Math.abs(this.speed) < targetMax * 0.65 && this.trafficMode !== 'padat') {
-        const targetLaneCand = -c.dir * 3.8;
-        const clear = !this.cars.some((o) => {
-          if (!o.active || o === c) return false;
-          const dist = Math.hypot(o.group.position.x - carX, o.group.position.z - carZ);
-          if (o.dir !== c.dir && dist < 42) return true;
-          if (o.dir === c.dir && Math.abs(o.laneOff - targetLaneCand) < 2.6 && dist < 18) return true;
-          return false;
-        });
-        if (clear) {
-          c.targetLane = targetLaneCand;
-          c.passCooldown = 4.5;
-        }
-      } else if (c.damageTimer <= 0 && Math.abs(c.laneOff - c.baseLane) > 0.5 && c.passCooldown < 1.5 && !busBlocked) {
-        const mergeClear = !this.cars.some(
-          (o) => o.active && o !== c && o.dir === c.dir && Math.abs(o.laneOff - c.baseLane) < 2.4 && Math.hypot(o.group.position.x - carX, o.group.position.z - carZ) < 12.5,
-        );
-        if (mergeClear) c.targetLane = c.baseLane;
-      }
-
-      c.laneOff = THREE.MathUtils.damp(c.laneOff, c.targetLane, 2.6, dt);
-      const shouldStop = c.damageTimer > 0 || (busBlocked && Math.abs(c.targetLane - c.baseLane) < 1.0) || carBlocked || redStop;
-      c.speed = THREE.MathUtils.damp(c.speed, shouldStop ? 0 : targetMax, shouldStop ? 6.5 : 1.4, dt);
-      c.u = (((c.u + (c.dir * c.speed * dt) / L) % 1) + 1) % 1;
-
-      // Strict anti-overlap arc-length separation so same-lane cars NEVER clip or merge
-      for (const o of this.cars) {
-        if (!o.active || o === c || o.dir !== c.dir) continue;
-        if (Math.abs(o.laneOff - c.laneOff) >= 2.25) continue;
-        const fwd = ((((o.u - c.u) * c.dir) % 1) + 1) % 1 * L;
-        const minGap = (c.length + o.length) * 0.54 + 3.4;
-        if (fwd > 0 && fwd < minGap) {
-          c.speed = Math.min(c.speed, o.speed * 0.92);
-          c.u = (((o.u - (c.dir * (minGap + 0.15)) / L) % 1) + 1) % 1;
-        }
       }
 
       // GTA-style radius culling: hide distant traffic car meshes cleanly while simulation keeps running
@@ -2332,15 +2628,16 @@ export class TrayekEropaEngine {
       const showCar = cDx * cDx + cDz * cDz <= 275 * 275;
       if (c.group.visible !== showCar) c.group.visible = showCar;
 
-      for (const w of c.wheels) w.rotation.x += (c.speed * dt) / 0.36;
+      for (const w of c.wheels) w.rotation.x += (c.speed * dt) / c.wheelRadius;
 
+      const brakingNow = carBrakingFlags[i];
       c.headlights.forEach((h) => (h.material as THREE.MeshBasicMaterial).color.set(this.headlightsActive ? '#fef9c3' : '#94a3b8'));
-      c.brakes.forEach((b) => (b.material as THREE.MeshBasicMaterial).color.set(shouldStop ? '#ff2222' : '#450a0a'));
-      const laneDiff = c.targetLane - c.laneOff;
-      const blinkOn = Math.floor(this.worldTime * 4) % 2 === 0;
+      c.brakes.forEach((b) => (b.material as THREE.MeshBasicMaterial).color.set(brakingNow ? '#ff2222' : '#450a0a'));
+      const blinkOn = Math.floor(this.worldTime * 3.8) % 2 === 0;
       const hazardCar = c.damageTimer > 0;
-      (c.blinkerL.material as THREE.MeshBasicMaterial).color.set((hazardCar || laneDiff < -0.3) && blinkOn ? '#f59e0b' : '#451a03');
-      (c.blinkerR.material as THREE.MeshBasicMaterial).color.set((hazardCar || laneDiff > 0.3) && blinkOn ? '#f59e0b' : '#451a03');
+      const relLat = c.latVel * c.dir;
+      (c.blinkerL.material as THREE.MeshBasicMaterial).color.set((hazardCar || relLat < -0.15) && blinkOn ? '#f59e0b' : '#451a03');
+      (c.blinkerR.material as THREE.MeshBasicMaterial).color.set((hazardCar || relLat > 0.15) && blinkOn ? '#f59e0b' : '#451a03');
 
       // HARD solid positional separation between bus (3 circles) and car (2 circles) — never pass through!
       if (this.mode === 'playing') {
@@ -2383,7 +2680,6 @@ export class TrayekEropaEngine {
         }
 
         if (maxPen > 0) {
-          // Immediately push bus outside vehicle hitbox (zero clipping / zero ghosting!)
           this.pos.x += sepNx * (maxPen + 0.04);
           this.pos.z += sepNz * (maxPen + 0.04);
           const impactSpeed = Math.abs(this.speed) + c.speed * 0.6;
@@ -2394,7 +2690,7 @@ export class TrayekEropaEngine {
             this.speed *= 0.65;
           }
           c.speed = 0;
-          c.damageTimer = Math.max(c.damageTimer, 9.5);
+          c.damageTimer = Math.max(c.damageTimer, 5.5);
 
           if (this.hitCooldown <= 0 && impactSpeed > 0.7) {
             this.hitCooldown = 1.1;
@@ -2455,8 +2751,8 @@ export class TrayekEropaEngine {
 
       const stride = this.worldTime * (walkStep > 0.001 ? 6.4 : 0.8) + w.phase;
       const bob = Math.abs(Math.sin(stride)) * 0.048;
-      // Sidewalk surface is at y + 0.14
-      w.group.position.set(wx, s.point.y + 0.14 + bob, wz);
+      // Sidewalk surface is at y + SIDEWALK_Y
+      w.group.position.set(wx, s.point.y + SIDEWALK_Y + bob, wz);
       w.group.rotation.y = s.yaw + (w.dir < 0 ? Math.PI : 0);
       const swing = Math.sin(stride) * (walkStep > 0.001 ? 0.48 : 0.06);
       w.legL.rotation.x = swing;
@@ -2533,6 +2829,8 @@ export class TrayekEropaEngine {
       const gas = this.engineOn && !this.doorsOpen && curFuel > 0.2 ? rawGas : 0;
       const driveGas = this.airBrake || inNeutral ? 0 : gas;
       const brk = Math.max(kBrk, gp.brake);
+      this.gasPedal = THREE.MathUtils.damp(this.gasPedal, rawGas, 18, dt);
+      this.brakePedal = THREE.MathUtils.damp(this.brakePedal, brk, 20, dt);
       const steerInput =
         Math.abs(gp.steer) > 0.05
           ? gp.steer
@@ -2547,15 +2845,76 @@ export class TrayekEropaEngine {
       const fx = Math.sin(this.heading);
       const fz = Math.cos(this.heading);
       const alignDir = fx * closest.sample.tangent.x + fz * closest.sample.tangent.z >= 0 ? 1 : -1;
-      // 2-point axle road sampling keeps bus tires flush on hills, valleys, and bridge ramps
-      const busFrontG = this.world.findClosest(this.pos.x + fx * (this.bus.frontOffsetZ * 0.72), this.pos.z + fz * (this.bus.frontOffsetZ * 0.72));
-      const busRearG = this.world.findClosest(this.pos.x - fx * (spec.length * 0.2), this.pos.z - fz * (spec.length * 0.2));
-      const axleSpan = Math.max(2.0, this.bus.frontOffsetZ * 0.72 + spec.length * 0.2);
-      const targetRoadY = Math.max(closest.sample.point.y, (busFrontG.sample.point.y + busRearG.sample.point.y) * 0.5) + 0.035;
-      const targetPitch = -Math.atan2(busFrontG.sample.point.y - busRearG.sample.point.y, axleSpan);
+      // Exact 4-corner road/terrain sampling with smooth curb ramp (zero teleport cliffs!)
+      const sampleSurfaceY = (x: number, z: number, hit: ReturnType<BuiltWorld['findClosest']>) => {
+        const latAbs = Math.abs(hit.lateral);
+        if (latAbs <= 7.72) return hit.sample.point.y + ROAD_DECK_Y;
+        if (latAbs <= 8.18) {
+          const t = (latAbs - 7.72) / (8.18 - 7.72);
+          const sm = t * t * (3 - 2 * t);
+          return hit.sample.point.y + ROAD_DECK_Y + (SIDEWALK_Y - ROAD_DECK_Y) * sm;
+        }
+        if (latAbs <= 11.45) return hit.sample.point.y + SIDEWALK_Y;
+        if (latAbs <= 16.2) {
+          const t = (latAbs - 11.45) / (16.2 - 11.45);
+          const sm = t * t * (3 - 2 * t);
+          const roadEdge = hit.sample.point.y + SIDEWALK_Y;
+          const groundY = this.world.getTerrainY(x, z) + 0.02;
+          return roadEdge * (1 - sm) + groundY * sm;
+        }
+        return this.world.getTerrainY(x, z) + 0.02;
+      };
+      const wb = Math.max(2.5, spec.wheelbase);
+      const halfTrack = Math.max(0.85, spec.width * 0.42);
+      const rx = -fz; // right vector (local -X when heading along +Z)
+      const rz = fx;
+      const midX = this.pos.x + fx * (wb * 0.5);
+      const midZ = this.pos.z + fz * (wb * 0.5);
+      const frontX = this.pos.x + fx * wb;
+      const frontZ = this.pos.z + fz * wb;
+      const busMidG = this.world.findClosest(midX, midZ);
+      const busFrontG = this.world.findClosest(frontX, frontZ);
+      const rearY = sampleSurfaceY(this.pos.x, this.pos.z, closest);
+      const midY = sampleSurfaceY(midX, midZ, busMidG);
+      const frontY = sampleSurfaceY(frontX, frontZ, busFrontG);
+      const crestLift = Math.max(0, midY - (rearY + frontY) * 0.5);
+      const targetRoadY = rearY + crestLift;
+      const targetPitch = -Math.atan2(frontY - rearY, wb);
       this.currentSlope = closest.sample.slope * alignDir;
-      this.pos.y = THREE.MathUtils.damp(this.pos.y, targetRoadY, 14, dt);
-      this.roadPitch = THREE.MathUtils.damp(this.roadPitch, targetPitch, 9, dt);
+      this.pos.y = Math.abs(targetRoadY - this.pos.y) > 1.2
+        ? targetRoadY
+        : THREE.MathUtils.damp(this.pos.y, targetRoadY, 24, dt);
+      const prevRoadPitch = this.lastRoadPitch;
+      this.roadPitch = Math.abs(targetPitch - this.roadPitch) > 0.14
+        ? targetPitch
+        : THREE.MathUtils.damp(this.roadPitch, targetPitch, 18, dt);
+      this.lastRoadPitch = this.roadPitch;
+
+      // Sample 4 wheel ground heights for genuine terrain-only suspension response
+      const rlX = this.pos.x - rx * halfTrack;
+      const rlZ = this.pos.z - rz * halfTrack;
+      const rrX = this.pos.x + rx * halfTrack;
+      const rrZ = this.pos.z + rz * halfTrack;
+      const flX = frontX - rx * halfTrack;
+      const flZ = frontZ - rz * halfTrack;
+      const frX = frontX + rx * halfTrack;
+      const frZ = frontZ + rz * halfTrack;
+      const hRL = this.world.findClosest(rlX, rlZ);
+      const hRR = this.world.findClosest(rrX, rrZ);
+      const hFL = this.world.findClosest(flX, flZ);
+      const hFR = this.world.findClosest(frX, frZ);
+      const yRL = sampleSurfaceY(rlX, rlZ, hRL);
+      const yRR = sampleSurfaceY(rrX, rrZ, hRR);
+      const yFL = sampleSurfaceY(flX, flZ, hFL);
+      const yFR = sampleSurfaceY(frX, frZ, hFR);
+      const cornerHits = [hFL, hFR, hRL, hRR];
+      const cornerYs = [yFL, yFR, yRL, yRR];
+      const cornerCoords = [
+        [flX, flZ],
+        [frX, frZ],
+        [rlX, rlZ],
+        [rrX, rrZ],
+      ];
 
       const enginePowerFactor = (1 + mods.engineLevel * 0.14) * (health.engine < 45 ? 0.68 : 1.0);
       const brakeFactor = health.brakes < 40 ? 0.62 : 1.0;
@@ -2599,16 +2958,21 @@ export class TrayekEropaEngine {
           ? 0.28 + 0.72 * (1 - Math.sin((this.shiftTimer / 0.32) * Math.PI * 0.5))
           : 1.0;
 
+      // Realistic gear-specific torque curve (low gears pull hard on launches & hills!)
+      const GEAR_TORQUE = [1.32, 1.12, 0.98, 0.88, 0.78, 0.7];
+      const activeGIdx = inReverse ? 0 : Math.max(0, Math.min(5, this.gearIndex - 1));
+      const gearTorque = spec.fuelType === 'electric' ? 1.05 : GEAR_TORQUE[activeGIdx];
+
       if (driveGas > 0.01) {
         if (inReverse) {
           const revTop = 8.4; // ~30 km/j smooth reverse gear
           const revRatio = Math.max(0, -this.speed) / revTop;
-          this.speed = Math.max(-revTop, this.speed - spec.accel * 0.88 * enginePowerFactor * driveGas * (1 - revRatio * 0.72) * dt);
+          this.speed = Math.max(-revTop, this.speed - spec.accel * 0.82 * enginePowerFactor * driveGas * (1 - revRatio * 0.72) * dt);
         } else {
           const topRatio = Math.max(0, this.speed) / (spec.topSpeed * (1 + mods.engineLevel * 0.08));
-          // Gentle low-end torque curve for butter-smooth starts
-          const launchEase = THREE.MathUtils.clamp(0.72 + (kmhAbs / 12) * 0.28, 0.72, 1.0);
-          this.speed += spec.accel * enginePowerFactor * driveGas * gearMult * shiftTorque * launchEase * (1 - topRatio * 0.7) * dt;
+          // Smooth heavy coach launch & gear torque curve
+          const launchEase = THREE.MathUtils.clamp(0.7 + (kmhAbs / 14) * 0.3, 0.7, 1.0);
+          this.speed += spec.accel * enginePowerFactor * driveGas * gearMult * gearTorque * shiftTorque * launchEase * (1 - topRatio * 0.65) * dt;
         }
         const load = 1 + Math.max(0, this.currentSlope) * 6.5;
         curFuel = Math.max(0, curFuel - spec.fuelBurnRate * driveGas * load * dt * 0.45);
@@ -2624,19 +2988,24 @@ export class TrayekEropaEngine {
         this.save.driverEnergy = Math.max(5, this.save.driverEnergy - (isNight ? 0.42 : 0.22) * dt);
       }
 
+      // Service Air Brake Pedal (continuous pneumatic pressure modulation + release hiss!)
       this.brakeApplied = brk > 0.08 || this.airBrake;
       if (brk > 0.08) {
-        if (Math.abs(this.speed) > 0.25) {
-          if (!this.braking) {
-            this.airPressure = Math.max(0, this.airPressure - 5.2);
-            this.braking = true;
-          }
-          const airFactor = this.airPressure > 20 ? 1.0 : 0.48;
+        if (!this.braking) {
+          this.braking = true;
+          this.brakePeakPress = brk;
+        } else {
+          this.brakePeakPress = Math.max(this.brakePeakPress, brk);
+        }
+        // Gradual continuous air consumption while holding brake pedal
+        this.airPressure = Math.max(0, this.airPressure - (2.4 + 2.6 * brk) * dt);
+        if (Math.abs(this.speed) > 0.22) {
+          const airFactor = this.airPressure > 18 ? 1.0 : 0.48;
           const wetGrip = this.weather === 'storm' ? 0.74 : this.weather === 'rain' ? 0.88 : 1.0;
-          const softDecel = spec.brakePower * 0.82 * brakeFactor * wetGrip * brk * airFactor * dt;
+          const softDecel = spec.brakePower * 0.88 * brakeFactor * wetGrip * brk * airFactor * dt;
           if (Math.abs(this.speed) <= softDecel) this.speed = 0;
           else this.speed -= Math.sign(this.speed) * softDecel;
-          health.brakes = Math.max(12, health.brakes - 0.06 * brk * dt);
+          health.brakes = Math.max(12, health.brakes - 0.055 * brk * dt);
           if (spec.fuelType === 'electric' && this.speed > 0.3) {
             this.isRegen = true;
             curFuel = Math.min(spec.fuelCapacity, curFuel + 0.9 * brk * dt);
@@ -2645,26 +3014,36 @@ export class TrayekEropaEngine {
           this.speed = 0;
         }
       } else {
-        if (this.braking) this.audio.playAirHiss(0.09);
+        if (this.braking) {
+          // Authentic pneumatic brake release "TSSSHH!" scaled to pedal pressure
+          this.audio.playAirHiss(0.06 + this.brakePeakPress * 0.09, 0.26, 2300);
+          this.brakePeakPress = 0;
+        }
         this.braking = false;
       }
 
-      // Dedicated Rem Angin (Air Brake): progressive controlled stop + solid parking hold!
+      // Dedicated Tuas Rem Angin / Parking Brake: progressive controlled stop + solid parking hold!
       if (this.airBrake) {
-        const airDecel = 4.6 * dt;
+        const airDecel = 5.2 * dt;
         if (Math.abs(this.speed) <= airDecel) {
           this.speed = 0;
         } else {
           this.speed -= Math.sign(this.speed) * airDecel;
-          this.airPressure = Math.max(12, this.airPressure - 2.4 * dt);
+          this.airPressure = Math.max(12, this.airPressure - 2.0 * dt);
         }
       } else if (this.engineOn) {
-        this.airPressure = Math.min(100, this.airPressure + 6.5 * dt);
+        this.airPressure = Math.min(100, this.airPressure + 7.2 * dt);
       } else {
-        this.airPressure = Math.min(100, this.airPressure + 1.8 * dt);
+        this.airPressure = Math.min(100, this.airPressure + 1.4 * dt);
       }
 
-      const drag = (0.14 + this.speed * this.speed * 0.0022 + (this.retarder && driveGas < 0.05 && this.speed > 0.5 ? 2.1 : 0)) * dt;
+      // 3-Stage Retarder / Exhaust Brake (smooth hill speed control, zero air drain!)
+      const retarderDecel = [0, 0.95, 1.85, 2.95][this.retarderLevel];
+      const drag =
+        (0.16 +
+          this.speed * this.speed * 0.0024 +
+          (this.retarderLevel > 0 && driveGas < 0.05 && Math.abs(this.speed) > 0.5 ? retarderDecel : 0)) *
+        dt;
       if (!this.airBrake) {
         this.speed += -this.currentSlope * 5.6 * dt;
       }
@@ -2676,8 +3055,9 @@ export class TrayekEropaEngine {
       }
       this.speed = THREE.MathUtils.clamp(this.speed, -8.5, spec.topSpeed * (1 + mods.engineLevel * 0.08));
 
-      const maxSteer = 0.56 / (1 + Math.abs(this.speed) * 0.11);
-      this.steerAngle = THREE.MathUtils.damp(this.steerAngle, steerInput * maxSteer, 5.5, dt);
+      // Balanced speed-sensitive steering curve (responsive on bends, steady on highway!)
+      const maxSteer = 0.52 / (1 + Math.abs(this.speed) * 0.058);
+      this.steerAngle = THREE.MathUtils.damp(this.steerAngle, steerInput * maxSteer, 6.2, dt);
       const yawRate = (this.speed * Math.tan(this.steerAngle)) / spec.wheelbase;
       const yawDelta = yawRate * dt;
       this.heading += yawDelta;
@@ -2709,15 +3089,112 @@ export class TrayekEropaEngine {
         }
       }
 
-      const accel = (this.speed - oldSpeed) / Math.max(0.001, dt);
-      const latAccel = this.speed * yawRate;
-      this.bodyRoll = THREE.MathUtils.damp(
-        this.bodyRoll,
-        THREE.MathUtils.clamp(latAccel * 0.011 * spec.maxRollFactor, -0.09, 0.09) + (this.doorsOpen ? 0.032 : 0),
-        5.0,
-        dt,
-      );
-      this.bodyPitch = THREE.MathUtils.damp(this.bodyPitch, THREE.MathUtils.clamp(-accel * 0.007, -0.05, 0.05), 5.0, dt);
+      const rawAccel = (this.speed - oldSpeed) / Math.max(0.008, dt);
+      const rawLatAccel = this.speed * yawRate;
+      // Low-pass filter accelerations so frame-time jitter never rocks the bus on flat asphalt!
+      this.smoothAccel = THREE.MathUtils.damp(this.smoothAccel, THREE.MathUtils.clamp(rawAccel, -12, 10), 10, dt);
+      this.smoothLatAccel = THREE.MathUtils.damp(this.smoothLatAccel, THREE.MathUtils.clamp(rawLatAccel, -10, 10), 9.5, dt);
+      const accel = rawAccel;
+      const latAccel = rawLatAccel;
+
+      // Terrain-driven air-ride suspension: rock-steady on smooth flat asphalt,
+      // only compresses/rolls/pitches for real curbs, bridge joints, off-road terrain, slopes, braking & turns!
+      const speedNorm = THREE.MathUtils.clamp(Math.abs(this.speed) / 9, 0, 1);
+      const onBridgeNow = this.world.isOnBridge(closest.sample.u);
+      if (this.cornerReady && onBridgeNow !== this.lastOnBridge && Math.abs(this.speed) > 1.2) {
+        // Single crisp bridge expansion-joint thump
+        this.suspVelY -= 0.14 * speedNorm;
+        this.bodyPitchVel -= 0.035 * speedNorm * Math.sign(this.speed);
+      }
+      this.lastOnBridge = onBridgeNow;
+
+      // Hill crest / dip vertical load transfer from real road slope curvature
+      const roadPitchRate = THREE.MathUtils.clamp((this.roadPitch - prevRoadPitch) / Math.max(0.01, dt), -0.8, 0.8);
+      if (Math.abs(this.speed) > 1.5 && Math.abs(roadPitchRate) > 0.018) {
+        this.suspVelY += roadPitchRate * Math.min(1.0, Math.abs(this.speed) * 0.06) * 0.22 * dt * 12;
+      }
+
+      // Per-wheel terrain impulse & cross-axle tilt (strictly zero on flat smooth asphalt!)
+      let terrainRollTarget = 0;
+      let terrainPitchTarget = 0;
+      if (this.cornerReady) {
+        let sumDelta = 0;
+        let frontDelta = 0;
+        let rearDelta = 0;
+        let leftDelta = 0;
+        let rightDelta = 0;
+        for (let ci = 0; ci < 4; ci++) {
+          const latAbsC = Math.abs(cornerHits[ci].lateral);
+          const dY = cornerYs[ci] - this.lastCornerY[ci];
+          // Only inject bump impulses for actual surface changes (curb step or unpaved ground), never smooth asphalt slope
+          let bump = 0;
+          if (latAbsC > 7.68 && Math.abs(dY) > 0.008 && Math.abs(dY) < 0.35 && Math.abs(this.speed) > 0.35) {
+            bump = dY * 0.75;
+          }
+          if (latAbsC > 11.45 && Math.abs(this.speed) > 0.4) {
+            const [cx, cz] = cornerCoords[ci];
+            const dirtRipple =
+              (Math.sin(cx * 0.62 + cz * 0.47) * 0.55 + Math.cos(cx * 1.15 - cz * 0.89) * 0.45) * 0.022 * speedNorm;
+            bump += dirtRipple;
+          }
+          sumDelta += bump;
+          if (ci < 2) frontDelta += bump;
+          else rearDelta += bump;
+          if (ci === 0 || ci === 2) leftDelta += bump;
+          else rightDelta += bump;
+          this.lastCornerY[ci] = cornerYs[ci];
+        }
+        // Curb / off-road lateral tilt difference between left & right tires
+        const sideDiff = ((yFL + yRL) - (yFR + yRR)) * 0.5;
+        const onUnevenSurface = cornerHits.some((h) => Math.abs(h.lateral) > 7.68);
+        if (onUnevenSurface) {
+          terrainRollTarget = THREE.MathUtils.clamp(Math.atan2(sideDiff, halfTrack * 2) * 0.55, -0.045, 0.045);
+          terrainPitchTarget = THREE.MathUtils.clamp((rearDelta - frontDelta) * 0.18, -0.025, 0.025);
+        }
+        this.suspVelY -= THREE.MathUtils.clamp(sumDelta * 1.45, -0.35, 0.35);
+        this.bodyPitchVel += THREE.MathUtils.clamp((rearDelta - frontDelta) * 0.32, -0.14, 0.14);
+        this.bodyRollVel += THREE.MathUtils.clamp((leftDelta - rightDelta) * 0.42, -0.16, 0.16);
+      } else {
+        for (let ci = 0; ci < 4; ci++) this.lastCornerY[ci] = cornerYs[ci];
+        this.cornerReady = true;
+      }
+
+      // Firm heavy-coach air-ride target angles (dead-zone on straight cruising prevents boat sway!)
+      const effLat = Math.abs(this.smoothLatAccel) < 0.45 ? 0 : this.smoothLatAccel - Math.sign(this.smoothLatAccel) * 0.45;
+      const effAcc = Math.abs(this.smoothAccel) < 0.35 ? 0 : this.smoothAccel - Math.sign(this.smoothAccel) * 0.35;
+      const rollTarget =
+        THREE.MathUtils.clamp(-effLat * 0.0052 * Math.min(1.25, spec.maxRollFactor), -0.042, 0.042) +
+        terrainRollTarget +
+        (this.doorsOpen ? -0.018 : 0);
+      const pitchTarget =
+        THREE.MathUtils.clamp(-effAcc * 0.0036, -0.026, 0.026) +
+        terrainPitchTarget;
+
+      // Near-critically damped 2nd-order spring-dampers (crisp, planted, zero endless wobbling!)
+      const dtClamped = Math.min(dt, 0.033);
+      this.suspVelY += (-this.suspY * 46 - this.suspVelY * 13.5) * dtClamped;
+      this.suspY = THREE.MathUtils.clamp(this.suspY + this.suspVelY * dtClamped, -0.11, 0.09);
+
+      this.bodyRollVel += ((rollTarget - this.bodyRoll) * 44 - this.bodyRollVel * 12.8) * dtClamped;
+      this.bodyRoll = THREE.MathUtils.clamp(this.bodyRoll + this.bodyRollVel * dtClamped, -0.065, 0.065);
+
+      this.bodyPitchVel += ((pitchTarget - this.bodyPitch) * 42 - this.bodyPitchVel * 12.6) * dtClamped;
+      this.bodyPitch = THREE.MathUtils.clamp(this.bodyPitch + this.bodyPitchVel * dtClamped, -0.042, 0.042);
+
+      // Snap micro-residuals cleanly to exact zero so flat asphalt is 100% motionless
+      if (Math.abs(rollTarget) < 0.0005 && Math.abs(this.bodyRoll) < 0.0004 && Math.abs(this.bodyRollVel) < 0.002) {
+        this.bodyRoll = 0;
+        this.bodyRollVel = 0;
+      }
+      if (Math.abs(pitchTarget) < 0.0005 && Math.abs(this.bodyPitch) < 0.0004 && Math.abs(this.bodyPitchVel) < 0.002) {
+        this.bodyPitch = 0;
+        this.bodyPitchVel = 0;
+      }
+      if (Math.abs(this.suspY) < 0.0005 && Math.abs(this.suspVelY) < 0.002) {
+        this.suspY = 0;
+        this.suspVelY = 0;
+      }
+
       this.kneelY = THREE.MathUtils.damp(this.kneelY, this.doorsOpen ? -0.1 : 0, 4.5, dt);
 
       // Realistic comfort thresholds (never punish smooth turns, normal braking, or Rem Angin!)
@@ -2828,17 +3305,13 @@ export class TrayekEropaEngine {
     const fx = Math.sin(this.heading);
     const fz = Math.cos(this.heading);
     this.bus.root.position.copy(this.pos);
-    this.bus.root.rotation.set(0, this.heading, 0);
-    const idleVib =
-      this.engineOn && spec.fuelType === 'diesel'
-        ? Math.sin(this.worldTime * 48) * 0.0042 * (Math.abs(this.speed) < 1 ? 1.25 : 0.45)
-        : 0;
-    const dmgWobble =
-      health.body < 60 && Math.abs(this.speed) > 2
-        ? Math.sin(this.worldTime * 19) * ((60 - health.body) / 60) * 0.022
-        : 0;
-    this.bus.body.rotation.set(this.roadPitch + this.bodyPitch, 0, this.bodyRoll + dmgWobble);
-    this.bus.body.position.y = this.kneelY + idleVib;
+    this.bus.root.rotation.order = 'YXZ';
+    // Pitch root around rear axle (z=0) so BOTH front & rear wheels sit flush on every slope!
+    this.bus.root.rotation.set(this.roadPitch, this.heading, 0);
+    // Body moves strictly from terrain-driven air suspension & kneeling (zero fake idle/damage wobble on flat roads!)
+    this.bus.body.rotation.order = 'YXZ';
+    this.bus.body.rotation.set(this.bodyPitch, 0, this.bodyRoll);
+    this.bus.body.position.y = this.kneelY + this.suspY;
 
     // Visible front radiator steam / smoke when engine is damaged
     if (health.engine < 60 && (this.engineOn || this.mode === 'playing')) {
@@ -2948,6 +3421,20 @@ export class TrayekEropaEngine {
     });
     this.bus.steeringWheel.rotation.z = -this.steerAngle * 6.5;
 
+    // Animated 3D interior levers & floor pedals
+    this.bus.airBrakeLever.rotation.x = THREE.MathUtils.damp(
+      this.bus.airBrakeLever.rotation.x,
+      this.airBrake ? -0.58 : 0.14,
+      14,
+      dt,
+    );
+    const inRevNow = this.manualGear ? this.gearIndex === -1 : this.autoDriveMode === 'R';
+    const inNeuNow = this.manualGear ? this.gearIndex === 0 : this.autoDriveMode === 'N';
+    const leverTargetX = inRevNow ? -0.34 : inNeuNow ? 0 : 0.28;
+    this.bus.gearLever.rotation.x = THREE.MathUtils.damp(this.bus.gearLever.rotation.x, leverTargetX, 12, dt);
+    this.bus.gasPedalMesh.rotation.x = 0.52 + this.gasPedal * 0.34;
+    this.bus.brakePedalMesh.rotation.x = 0.48 + this.brakePedal * 0.36;
+
     // Animated Strobe LED Mod!
     if (mods.strobeLed) {
       const idxWave = Math.floor(this.worldTime * 10) % 6;
@@ -2958,30 +3445,63 @@ export class TrayekEropaEngine {
       });
     }
 
-    if (this.wipersOn) {
-      this.wiperPhase += dt * (this.weather === 'storm' ? 6.8 : this.weather === 'rain' ? 4.8 : 3.2);
-      const sweep = Math.sin(this.wiperPhase) * 0.85;
-      this.bus.wiperL.rotation.z = sweep;
-      this.bus.wiperR.rotation.z = sweep;
-      if (Math.sign(sweep) !== this.wiperLastSide && Math.sign(sweep) !== 0 && this.mode === 'playing') {
-        this.wiperLastSide = Math.sign(sweep);
-        this.audio.playWiperSwish();
+    // Multi-stage Wiper stalk (OFF / INT / LOW / HIGH)
+    if (this.wiperMode !== 'off') {
+      if (this.wiperMode === 'int' && this.wiperPauseTimer > 0) {
+        this.wiperPauseTimer = Math.max(0, this.wiperPauseTimer - dt);
+        this.bus.wiperL.rotation.z = THREE.MathUtils.damp(this.bus.wiperL.rotation.z, -0.82, 8, dt);
+        this.bus.wiperR.rotation.z = THREE.MathUtils.damp(this.bus.wiperR.rotation.z, -0.82, 8, dt);
+      } else {
+        const wSpeed = this.wiperMode === 'high' ? 7.2 : this.wiperMode === 'low' ? 4.8 : 3.6;
+        const prevPhase = this.wiperPhase;
+        this.wiperPhase += dt * wSpeed;
+        const sweep = Math.sin(this.wiperPhase - Math.PI * 0.5) * 0.85;
+        this.bus.wiperL.rotation.z = sweep;
+        this.bus.wiperR.rotation.z = sweep;
+        if (Math.sign(sweep) !== this.wiperLastSide && Math.sign(sweep) !== 0 && this.mode === 'playing') {
+          this.wiperLastSide = Math.sign(sweep);
+          this.audio.playWiperSwish();
+        }
+        if (this.wiperMode === 'int' && Math.floor(prevPhase / (Math.PI * 2)) !== Math.floor(this.wiperPhase / (Math.PI * 2))) {
+          this.wiperPauseTimer = 1.65;
+        }
       }
     } else {
       this.bus.wiperL.rotation.z = THREE.MathUtils.damp(this.bus.wiperL.rotation.z, -0.82, 5, dt);
       this.bus.wiperR.rotation.z = THREE.MathUtils.damp(this.bus.wiperR.rotation.z, -0.82, 5, dt);
     }
 
+    // Multi-stage Lights (OFF / PARKING / LOW / HIGH + High-Beam Flash + Cabin Dome Light)
     const bodyFlicker = health.body < 55 && Math.sin(this.worldTime * 37) > 0.72;
+    const isHigh = this.lightMode === 'high' || this.highBeamFlash;
+    const isParking = this.lightMode !== 'off' || this.highBeamFlash;
     this.bus.headlightMeshes.forEach((m, idx) => {
       const deadSide = bodyFlicker && idx === 0;
       (m.material as THREE.MeshBasicMaterial).color.set(
-        this.headlightsActive && !deadSide ? '#fff8cc' : '#475569',
+        isHigh && !deadSide ? '#ffffff' : this.headlightsActive && !deadSide ? '#fff3b0' : '#475569',
       );
     });
-    this.bus.spotLeft.intensity = this.headlightsActive && !bodyFlicker ? 58 : 0;
-    this.bus.spotRight.intensity = this.headlightsActive ? 58 : 0;
-    this.bus.brakeMeshes.forEach((m) => (m.material as THREE.MeshBasicMaterial).color.set(this.brakeApplied || this.doorsOpen ? '#ff2424' : '#551111'));
+    this.bus.parkingLightMeshes.forEach((m, idx) => {
+      (m.material as THREE.MeshBasicMaterial).color.set(
+        isParking ? (idx % 2 === 0 ? '#f8fafc' : '#fde047') : '#475569',
+      );
+    });
+    const spotPower = isHigh ? 118 : this.lightMode === 'low' ? 58 : 0;
+    const spotDist = isHigh ? 135 : 78;
+    const spotAngle = isHigh ? 0.72 : 0.6;
+    this.bus.spotLeft.intensity = !bodyFlicker ? spotPower : 0;
+    this.bus.spotRight.intensity = spotPower;
+    this.bus.spotLeft.distance = spotDist;
+    this.bus.spotRight.distance = spotDist;
+    this.bus.spotLeft.angle = spotAngle;
+    this.bus.spotRight.angle = spotAngle;
+    this.bus.cabinLight.intensity = this.cabinLight ? 6.5 : 0;
+
+    this.bus.brakeMeshes.forEach((m) =>
+      (m.material as THREE.MeshBasicMaterial).color.set(
+        this.brakeApplied || this.doorsOpen ? '#ff2424' : isParking ? '#b91c1c' : '#551111',
+      ),
+    );
     const leftOn = (this.blinker === 'left' || this.blinker === 'hazard') && this.blinkerPhase;
     const rightOn = (this.blinker === 'right' || this.blinker === 'hazard') && this.blinkerPhase;
     this.bus.leftBlinkers.forEach((m) => (m.material as THREE.MeshBasicMaterial).color.set(leftOn ? '#f59e0b' : '#451a03'));
@@ -3024,6 +3544,7 @@ export class TrayekEropaEngine {
       !this.doorsOpen &&
       curFuel > 0.2 &&
       (this.keys.arrowup || this.keys.w || this.touch.gas || gp.gas > 0.05);
+    const isInReverseGear = this.mode === 'playing' && (this.manualGear ? this.gearIndex === -1 : this.autoDriveMode === 'R');
     this.audio.updateEngine(
       this.engineOn ? this.rpmRatio : 0,
       this.speed,
@@ -3036,6 +3557,7 @@ export class TrayekEropaEngine {
       mods.hornMode,
       dt,
       this.engineOn,
+      isInReverseGear,
     );
 
     const isCockpit = this.mode === 'playing' && this.cameraView === 1;
@@ -3093,14 +3615,20 @@ export class TrayekEropaEngine {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 62 + Math.min(10, Math.abs(this.speed) * 0.45), 4, dt);
       this.camera.updateProjectionMatrix();
     } else if (this.cameraView === 1) {
-      _v1.set(0.62, spec.type === 'doubledecker' ? 2.58 : 2.48, this.bus.frontOffsetZ - 1.72);
-      this.bus.body.localToWorld(_v1);
+      // Human-neck stabilized cockpit view: rock-steady horizon on flat roads, subtle suspension feel on real bumps!
+      const eyeY = spec.type === 'doubledecker' ? 2.58 : 2.48;
+      _v1.set(0.62, eyeY + this.kneelY + this.suspY * 0.45, this.bus.frontOffsetZ - 1.72);
+      this.bus.root.localToWorld(_v1);
       const lookDist = 14;
       const lx = Math.sin(this.camYawOffset) * Math.cos(this.camPitchOffset) * lookDist;
       const ly = Math.sin(this.camPitchOffset) * lookDist;
       const lz = Math.cos(this.camYawOffset) * Math.cos(this.camPitchOffset) * lookDist;
-      _v2.set(0.58 - lx, (spec.type === 'doubledecker' ? 2.28 : 2.18) + ly, this.bus.frontOffsetZ - 1.72 + lz);
-      this.bus.body.localToWorld(_v2);
+      _v2.set(
+        0.58 - lx,
+        (spec.type === 'doubledecker' ? 2.28 : 2.18) + this.kneelY + this.suspY * 0.35 + ly - this.bodyPitch * 4.5,
+        this.bus.frontOffsetZ - 1.72 + lz,
+      );
+      this.bus.root.localToWorld(_v2);
       this.camera.position.set(_v1.x + shakeX * 0.3, _v1.y + shakeY * 0.3, _v1.z);
       this.camera.lookAt(_v2);
       this.camera.fov = 72;
@@ -3396,12 +3924,20 @@ export class TrayekEropaEngine {
       alightingCount: this.alightingCount,
       boardingProgress: this.stopServed ? 1 : Math.min(1, this.stopServiceTimer / 1.9),
       retarder: this.retarder,
+      retarderLevel: this.retarderLevel,
       blinker: this.blinker,
       blinkerOn: this.blinkerPhase,
       headlights: this.headlightsActive,
+      lightMode: this.lightMode,
+      highBeamFlash: this.highBeamFlash,
+      cabinLight: this.cabinLight,
       wipers: this.wipersOn,
+      wiperMode: this.wiperMode,
       strobeLed: mods.strobeLed,
       hornActive: this.hornActive,
+      gasPedal: this.gasPedal,
+      brakePedal: this.brakePedal,
+      reverseAlert: this.manualGear ? this.gearIndex === -1 : this.autoDriveMode === 'R',
       cameraView: this.cameraView,
       cameraLabel: CAMERA_LABELS[this.cameraView],
       clockHour: this.clockHour,
@@ -3533,10 +4069,11 @@ export class TrayekEropaEngine {
       // Place chevrons centered along player's forward lane (+right * 2.1m matching right-side drive)
       m.position.set(
         s.point.x + s.right.x * 2.0,
-        s.point.y + 0.16,
+        s.point.y + ROAD_DECK_Y + 0.09,
         s.point.z + s.right.z * 2.0,
       );
-      m.rotation.set(0, s.yaw, 0);
+      m.rotation.order = 'YXZ';
+      m.rotation.set(-Math.atan(s.slope), s.yaw, 0);
       const wave = Math.sin(this.navAnimPhase - i * 0.75) * 0.5 + 0.5;
       const fade = 1 - i / (this.navChevrons.length + 0.8);
       const mat = m.material as THREE.MeshBasicMaterial;

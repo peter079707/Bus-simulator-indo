@@ -385,11 +385,11 @@ export function PauseModal({
         <div className="grid grid-cols-1 gap-3 border-t border-white/10 pt-4 text-[11px] text-slate-400 md:grid-cols-3">
           <div>
             <div className="mb-1 font-semibold text-amber-300">HP & Tablet Android (Layar Sentuh)</div>
-            <p>Multi-touch aktif: jempol kiri putar Setir / Panah, jempol kanan injak pedal Gas & Rem. Pilih R · N · D atau 1–6 langsung di Persneling, ketuk Rem Angin (P), dan gunakan tombol layar sentuh di bilah atas bila ingin menampilkan/menyembunyikan pedal.</p>
+            <p>Multi-touch aktif di semua sudut kamera: jempol kiri putar Setir / Panah, jempol kanan injak pedal REM ANGIN & GAS. Tuas Rem Angin (P), Retarder (0–3), Persneling (R · N · D / 1–6), Lampu (OFF/KOTA/DEKAT/JAUH, DIM, Kabin), serta Wiper (OFF/INT/LOW/HIGH) selalu tampil di layar.</p>
           </div>
           <div>
             <div className="mb-1 font-semibold text-slate-200">Kontrol Keyboard PC</div>
-            <p>K: Starter · P: Peta GPS · T: Lalu Lintas · WASD / Panah: Setir, Gas, Rem · Spasi: Pintu · U: Rem Angin · R: Retarder · H: Klakson / Telolet · Z/X/B: Sein & Hazard · V: Wiper · L: Lampu · C: Kamera · M: Matik/Manual · N: Netral · Q/E: Gigi · G: Garasi · F: Reset Jalur</p>
+            <p>K: Starter · P: Peta GPS · T: Lalu Lintas · WASD / Panah: Setir, Gas, Pedal Rem Angin · Spasi: Pintu · U: Tuas Rem Angin (P) · R: Retarder (0–3) · H: Klakson / Telolet · Z/X/B: Sein & Hazard · V: Mode Wiper · L: Mode Lampu · J: Tahan Dim · I: Lampu Kabin · C: Kamera · M: Matik/Manual · N: Netral · Q/E: Gigi · G: Garasi · F: Reset Jalur</p>
           </div>
           <div>
             <div className="mb-1 flex items-center gap-1.5 font-semibold text-slate-200">
