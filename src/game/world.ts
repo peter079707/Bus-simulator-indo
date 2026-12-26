@@ -509,7 +509,12 @@ export function buildWorld(
         ptsB[i].x, ptsB[i].y, ptsB[i].z,
       );
       uv.push(0, vCoord, 1, vCoord);
-      if (i < SAMPLE_COUNT) {
+      const onOtherRoad = (p: THREE.Vector3) => findClosest(p.x, p.z).distSq < 49;
+      const crossing =
+        Math.min(Math.abs(offsetA), Math.abs(offsetB)) >= 7.5 &&
+        i < SAMPLE_COUNT &&
+        (onOtherRoad(ptsA[i]) || onOtherRoad(ptsB[i]) || onOtherRoad(ptsA[i + 1]) || onOtherRoad(ptsB[i + 1]));
+      if (i < SAMPLE_COUNT && !crossing) {
         const k = i * 2;
         const n = (i + 1) * 2;
         idx.push(k, k + 1, n, k + 1, n + 1, n);
@@ -1409,7 +1414,22 @@ export function buildWorld(
   });
 
   const pois: PoiNode[] = route.pois.map((poi, idx) => {
-    const s = sampleAt(poi.u);
+    // Geser halte sepanjang rute sampai seluruh tapaknya tidak menimpa ruas jalan lain
+    const clearAt = (u: number) => {
+      const c = sampleAt(u);
+      for (const off of [10.6, 14, 19]) {
+        for (const along of [-8, 0, 8]) {
+          const p = c.point.clone().addScaledVector(c.right, off).addScaledVector(c.tangent, along);
+          if (findClosest(p.x, p.z).distSq < 90) return false;
+        }
+      }
+      return true;
+    };
+    let poiU = poi.u;
+    for (let k = 1; k <= 60 && !clearAt(poiU); k++) {
+      poiU = (poi.u + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * 0.004 + 1) % 1;
+    }
+    const s = sampleAt(poiU);
     const shelterPos = s.point.clone().addScaledVector(s.right, 10.6);
     const stopPos = s.point.clone().addScaledVector(s.right, 4.3);
 
@@ -1565,7 +1585,7 @@ export function buildWorld(
       kind: poi.kind,
       lineCode: poi.lineCode,
       subtitle: poi.subtitle,
-      u: poi.u,
+      u: poiU,
       stopPos,
       shelterPos,
       tangent: s.tangent.clone(),

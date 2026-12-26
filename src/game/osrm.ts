@@ -1161,7 +1161,8 @@ function projectGeoToWorld(
     const frac = t - Math.floor(t);
     const smoothF = frac * frac * (3 - 2 * frac);
     const rawElev = waypoints[wi].elev * (1 - smoothF) + waypoints[wn].elev * smoothF;
-    const elev = 0.25 + ((rawElev - minElev) / elevSpan) * targetMaxElev;
+    void rawElev; void minElev; void elevSpan; void targetMaxElev;
+    const elev = 0.25; // dunia dibuat rata supaya ruas yang berdekatan tidak bertingkat
     return {
       x: p.x * scale,
       y: elev,
