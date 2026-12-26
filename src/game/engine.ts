@@ -52,6 +52,7 @@ interface TrafficCar {
   blinkerL: THREE.Mesh;
   blinkerR: THREE.Mesh;
   wheels: THREE.Object3D[];
+  smoothPitch: number;
   passCooldown: number;
 }
 
@@ -179,6 +180,8 @@ export class TrayekEropaEngine {
   private manualGear = false;
   private gearIndex = 1;
   private lastGear = 1;
+  private shiftTimer = 0;
+  private shiftCooldown = 0;
   private airPressure = 100;
   private braking = false;
   private brakeApplied = false;
@@ -292,7 +295,7 @@ export class TrayekEropaEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.12;
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
@@ -798,6 +801,20 @@ export class TrayekEropaEngine {
       blinkerR.position.set(-0.86, hlY, fz);
       g.add(blinkerL, blinkerR);
 
+      // Grounded soft radial contact shadow beneath every traffic vehicle
+      const shadowQuad = new THREE.Mesh(
+        new THREE.PlaneGeometry(isTruck ? 3.2 : 2.8, vLen * 1.18),
+        new THREE.MeshBasicMaterial({
+          map: this.tex.contactShadow,
+          transparent: true,
+          opacity: 0.56,
+          depthWrite: false,
+        }),
+      );
+      shadowQuad.rotation.x = -Math.PI / 2;
+      shadowQuad.position.set(0, 0.03, isTruck ? -0.1 : 0);
+      g.add(shadowQuad);
+
       const dir: 1 | -1 = i % 2 === 0 ? 1 : -1;
       const baseLane = dir * 3.85;
       this.scene.add(g);
@@ -817,6 +834,7 @@ export class TrayekEropaEngine {
         blinkerL,
         blinkerR,
         wheels,
+        smoothPitch: 0,
         passCooldown: 0,
       });
     }
@@ -1389,7 +1407,13 @@ export class TrayekEropaEngine {
     const next = Math.max(1, Math.min(6, this.gearIndex + delta));
     if (next !== this.gearIndex) {
       this.gearIndex = next;
-      this.audio.playAirHiss(0.05);
+      this.shiftTimer = 0.28;
+      this.shiftCooldown = 0.35;
+      if (delta < 0 && this.engineOn) {
+        // Smooth rev-match blip on downshift
+        this.rpmRatio = Math.min(0.95, this.rpmRatio + 0.16);
+      }
+      this.audio.playGearShiftPuff(0.055);
     }
   }
 
@@ -1711,6 +1735,20 @@ export class TrayekEropaEngine {
     this.world.moonDisc.position.set(this.pos.x - sunX * 400, -sunY * 340 + 20, this.pos.z - 120);
     this.world.moonDisc.visible = sunY < 0.08 && !isFog;
 
+    // Gentle drifting clouds tinted by time of day & weather
+    this.world.cloudGroup.position.set(this.pos.x, 0, this.pos.z);
+    this.world.cloudGroup.rotation.y = this.worldTime * (isStorm ? 0.022 : 0.008);
+    this.world.cloudMaterial.color
+      .set('#ffffff')
+      .lerp(_cSun.set('#fed7aa'), twilight * 0.65)
+      .lerp(_cFog.set(isStorm ? '#475569' : '#94a3b8'), overcast * 0.72)
+      .lerp(_cFog.set('#1e293b'), nightFactor * 0.75);
+    this.world.cloudMaterial.opacity = THREE.MathUtils.lerp(
+      0.55,
+      isStorm ? 0.88 : overcast > 0.3 ? 0.82 : 0.64,
+      overcast,
+    ) * (1 - nightFactor * 0.55);
+
     const fog = this.scene.fog as THREE.Fog;
     fog.color.copy(_cHor);
     fog.near = isFog ? 26 : isStorm ? 40 : isWet ? 70 : this.weather === 'overcast' ? 115 : 145;
@@ -1718,16 +1756,19 @@ export class TrayekEropaEngine {
 
     this.sunLight.color.set('#fff1d1').lerp(_cSun.set('#ff9b54'), twilight * 0.7).lerp(_cFog.set('#7fa4d6'), nightFactor);
     this.sunLight.intensity =
-      Math.max(0.24, (dayFactor * 1.6 + twilight * 0.55) * (1 - overcast * 0.52)) + this.lightningFlash * 2.1;
-    this.sunLight.position.set(this.pos.x + Math.max(-90, sunX * 110), Math.max(28, sunY * 120 + 25), this.pos.z + 45);
-    this.sunLight.target.position.copy(this.pos);
+      Math.max(0.24, (dayFactor * 1.65 + twilight * 0.55) * (1 - overcast * 0.52)) + this.lightningFlash * 2.1;
+    // Texel-snap shadow camera anchor to eliminate shadow swimming/shimmer while moving
+    const sxSnap = Math.round(this.pos.x * 0.5) * 2;
+    const szSnap = Math.round(this.pos.z * 0.5) * 2;
+    this.sunLight.position.set(sxSnap + Math.max(-90, sunX * 110), Math.max(28, sunY * 120 + 25), szSnap + 45);
+    this.sunLight.target.position.set(sxSnap, this.pos.y, szSnap);
 
     _cHemiSky.set('#b8d9f8').lerp(_cFog.set('#223254'), nightFactor);
     _cHemiGnd.set('#4c6b41').lerp(_cFog.set('#141923'), nightFactor);
     this.hemiLight.color.copy(_cHemiSky);
     this.hemiLight.groundColor.copy(_cHemiGnd);
-    this.hemiLight.intensity = 0.4 + dayFactor * 0.52 + this.lightningFlash * 0.8;
-    this.ambientLight.intensity = 0.16 + nightFactor * 0.24;
+    this.hemiLight.intensity = 0.45 + dayFactor * 0.56 + this.lightningFlash * 0.8;
+    this.ambientLight.intensity = 0.18 + nightFactor * 0.24;
 
     if (this.save.preferences.autoHeadlights) {
       this.headlightsActive = nightFactor > 0.35 || isWet || isFog;
@@ -1742,8 +1783,8 @@ export class TrayekEropaEngine {
     });
 
     const wetness = Math.min(1, this.rainIntensity);
-    this.world.roadMaterial.roughness = THREE.MathUtils.lerp(0.8, 0.18, wetness);
-    this.world.roadMaterial.metalness = THREE.MathUtils.lerp(0.08, 0.42, wetness);
+    this.world.roadMaterial.roughness = THREE.MathUtils.lerp(0.8, 0.16, wetness);
+    this.world.roadMaterial.metalness = THREE.MathUtils.lerp(0.08, 0.46, wetness);
 
     if (this.world.waterMaterial.map) {
       this.world.waterMaterial.map.offset.x = (this.worldTime * (isStorm ? 0.08 : 0.03)) % 1;
@@ -1776,19 +1817,23 @@ export class TrayekEropaEngine {
     const hx = this.pos.x + Math.sin(this.heading) * hitchDist;
     const hz = this.pos.z + Math.cos(this.heading) * hitchDist;
     const angleDiff = Math.atan2(Math.sin(this.heading - this.trailerHeading), Math.cos(this.heading - this.trailerHeading));
-    const clampedDiff = THREE.MathUtils.clamp(angleDiff, -0.68, 0.68);
-    this.trailerHeading = this.heading - clampedDiff;
-    const trailRate = Math.min(1, Math.abs(this.speed) * 0.24 * dt + 0.0001);
-    this.trailerHeading = Math.atan2(
-      Math.sin(this.trailerHeading + clampedDiff * trailRate),
-      Math.cos(this.trailerHeading + clampedDiff * trailRate),
+    const followSpeed = Math.min(1, Math.abs(this.speed) * 0.38 * dt);
+    const nextAngle = Math.atan2(
+      Math.sin(this.trailerHeading + angleDiff * followSpeed),
+      Math.cos(this.trailerHeading + angleDiff * followSpeed),
     );
+    const clampedDiff = THREE.MathUtils.clamp(
+      Math.atan2(Math.sin(this.heading - nextAngle), Math.cos(this.heading - nextAngle)),
+      -0.62,
+      0.62,
+    );
+    this.trailerHeading = this.heading - clampedDiff;
     this.trailerPos.set(hx, this.pos.y, hz);
     this.bus.trailerRoot.position.copy(this.trailerPos);
-    this.bus.trailerRoot.rotation.set(this.roadPitch * 0.85, this.trailerHeading, 0);
+    this.bus.trailerRoot.rotation.set(this.roadPitch * 0.85, this.trailerHeading, this.bodyRoll * 0.35);
     this.bus.bellows.position.set(hx, this.pos.y + this.kneelY, hz);
     this.bus.bellows.rotation.set(this.roadPitch, this.heading - clampedDiff * 0.5, this.bodyRoll * 0.5);
-    this.bus.trailerWheels?.forEach((w) => (w.spin.rotation.x += (this.speed * dt) / 0.54));
+    this.bus.trailerWheels?.forEach((w) => (w.spin.rotation.x += (this.speed * dt) / 0.53));
   }
 
   private updateTraffic(dt: number, fx: number, fz: number): void {
@@ -1833,8 +1878,11 @@ export class TrayekEropaEngine {
       const cz = Math.cos(yaw);
       const carX = s.point.x + s.right.x * c.laneOff;
       const carZ = s.point.z + s.right.z * c.laneOff;
-      c.group.position.set(carX, s.point.y + 0.04, carZ);
-      c.group.rotation.set(-s.slope * c.dir * 0.85, yaw, 0);
+      const laneSteerYaw = THREE.MathUtils.clamp((c.targetLane - c.laneOff) * -0.095 * c.dir, -0.22, 0.22);
+      const targetPitch = -Math.atan(s.slope * c.dir);
+      c.smoothPitch = THREE.MathUtils.damp(c.smoothPitch, targetPitch, 9.0, dt);
+      c.group.position.set(carX, s.point.y + 0.03, carZ);
+      c.group.rotation.set(c.smoothPitch, yaw + laneSteerYaw, 0);
 
       const isAhead = (px: number, pz: number, dist: number, w: number) => {
         const f = (px - carX) * cx + (pz - carZ) * cz;
@@ -1997,21 +2045,47 @@ export class TrayekEropaEngine {
       const brakeFactor = health.brakes < 40 ? 0.62 : 1.0;
 
       const kmhAbs = Math.abs(this.speed) * 3.6;
+      const topKmh = Math.max(40, spec.topSpeed * (1 + mods.engineLevel * 0.08) * 3.6);
+      const GEAR_FRAC = [0.22, 0.37, 0.53, 0.69, 0.85, 1.04];
+
+      this.shiftTimer = Math.max(0, this.shiftTimer - dt);
+      this.shiftCooldown = Math.max(0, this.shiftCooldown - dt);
+
       let gearMult = 1;
       if (this.manualGear) {
-        const gearTop = this.gearIndex * (spec.topSpeed * 3.6 / 5.5);
-        if (kmhAbs > gearTop) gearMult = 0.08;
-        else if (this.gearIndex >= 4 && kmhAbs < (this.gearIndex - 2) * 8) gearMult = 0.55;
-      } else {
-        this.gearIndex = Math.max(1, Math.min(6, 1 + Math.floor(kmhAbs / 13.5)));
+        const gearTop = topKmh * GEAR_FRAC[this.gearIndex - 1];
+        const prevTop = this.gearIndex === 1 ? 0 : topKmh * GEAR_FRAC[this.gearIndex - 2];
+        if (kmhAbs > gearTop * 1.02) gearMult = 0.06; // gentle rev limiter
+        else if (this.gearIndex >= 3 && kmhAbs < prevTop * 0.52) gearMult = 0.52; // bogging in high gear
+      } else if (this.shiftCooldown <= 0 && this.speed >= -0.15) {
+        const curTop = topKmh * GEAR_FRAC[this.gearIndex - 1];
+        const prevTop = this.gearIndex === 1 ? 0 : topKmh * GEAR_FRAC[this.gearIndex - 2];
+        const upshiftRatio = gas > 0.75 ? 0.88 : 0.74;
+        const downshiftRatio = gas > 0.82 ? 0.78 : 0.56;
+        if (this.gearIndex < 6 && kmhAbs > curTop * upshiftRatio) {
+          this.gearIndex += 1;
+          this.shiftTimer = spec.fuelType === 'electric' ? 0.06 : 0.32;
+          this.shiftCooldown = 0.78;
+        } else if (this.gearIndex > 1 && kmhAbs < prevTop * downshiftRatio) {
+          this.gearIndex -= 1;
+          this.shiftTimer = spec.fuelType === 'electric' ? 0.04 : 0.24;
+          this.shiftCooldown = 0.72;
+        }
       }
+
+      // Smooth clutch torque cut during gear transitions (no harsh slam or jerk!)
+      const shiftTorque =
+        this.shiftTimer > 0 && spec.fuelType !== 'electric'
+          ? 0.28 + 0.72 * (1 - Math.sin((this.shiftTimer / 0.32) * Math.PI * 0.5))
+          : 1.0;
 
       if (gas > 0.01) {
         const topRatio = Math.max(0, this.speed) / (spec.topSpeed * (1 + mods.engineLevel * 0.08));
-        this.speed += spec.accel * enginePowerFactor * gas * gearMult * (1 - topRatio * 0.72) * dt;
+        // Gentle low-end torque curve for butter-smooth starts
+        const launchEase = THREE.MathUtils.clamp(0.72 + (kmhAbs / 12) * 0.28, 0.72, 1.0);
+        this.speed += spec.accel * enginePowerFactor * gas * gearMult * shiftTorque * launchEase * (1 - topRatio * 0.7) * dt;
         const load = 1 + Math.max(0, this.currentSlope) * 6.5;
         curFuel = Math.max(0, curFuel - spec.fuelBurnRate * gas * load * dt * 0.45);
-        // Gentle realistic engine wear & heat buildup
         health.tempC = THREE.MathUtils.damp(health.tempC, 92 + this.currentSlope * 90 + (this.rpmRatio > 0.88 ? 18 : 0), 0.25, dt);
         health.engine = Math.max(10, health.engine - (health.tempC > 105 ? 0.22 : 0.028) * gas * dt);
       } else {
@@ -2089,12 +2163,22 @@ export class TrayekEropaEngine {
         this.toast(`Mengemudi terlalu kasar! −${formatRp(15000)}`, 'warning');
       }
 
-      const gBand = Math.max(12, (spec.topSpeed * 3.6) / 6);
-      this.rpmRatio = this.engineOn
-        ? THREE.MathUtils.clamp(0.16 + ((kmhAbs % gBand) / gBand) * 0.72 + (gas > 0 ? 0.14 : 0), 0.15, 1.0)
+      // Physically-linked damped RPM curve matched to active gear ratio (zero modulo snapping!)
+      const gTopKmh = topKmh * GEAR_FRAC[this.gearIndex - 1];
+      const gBaseKmh = this.gearIndex === 1 ? 0 : topKmh * GEAR_FRAC[this.gearIndex - 2] * 0.45;
+      const gRatio = THREE.MathUtils.clamp((kmhAbs - gBaseKmh) / Math.max(12, gTopKmh - gBaseKmh), 0, 1.08);
+      const targetRpm = this.engineOn
+        ? this.speed < -0.15
+          ? THREE.MathUtils.clamp(0.2 + (kmhAbs / 18) * 0.52 + (brk > 0.05 ? 0.08 : 0), 0.16, 0.85)
+          : THREE.MathUtils.clamp(
+              0.16 + gRatio * 0.72 + (gas > 0.05 ? 0.08 : -0.03) - (this.shiftTimer > 0 ? 0.1 : 0),
+              0.14,
+              0.98,
+            )
         : this.engineStarting
         ? 0.34
         : 0;
+      this.rpmRatio = THREE.MathUtils.damp(this.rpmRatio, targetRpm, this.shiftTimer > 0 ? 5.2 : 8.5, dt);
       this.save.busFuel[spec.id] = curFuel;
 
       // Active POI Boarding / Mission Advance
@@ -2260,7 +2344,7 @@ export class TrayekEropaEngine {
     }
 
     this.bus.wheels.forEach((w) => {
-      w.spin.rotation.x += (this.speed * dt) / 0.54;
+      w.spin.rotation.x += (this.speed * dt) / 0.53;
       if (w.isFront) w.pivot.rotation.y = this.steerAngle;
     });
     this.bus.steeringWheel.rotation.z = -this.steerAngle * 6.5;
