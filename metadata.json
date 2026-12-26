@@ -1,0 +1,6 @@
+{
+  "name": "Trayek Eropa",
+  "description": "Simulator bus 3D Eropa dengan 5 armada (termasuk bus gandeng, tingkat, dan listrik), 4 distrik berbukit, jembatan sungai, cuaca hujan dinamis, siklus siang-malam, AI lalu lintas pindah lajur, penumpang berjalan naik-turun, garasi, dan dukungan stik PS5 DualSense.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
