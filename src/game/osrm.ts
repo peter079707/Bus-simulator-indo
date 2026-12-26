@@ -1202,38 +1202,85 @@ function projectGeoToWorld(
   };
   smooth(3);
 
-  // Hanya pisahkan ruas yang SEJAJAR & menumpuk (pergi-pulang di jalan yang sama).
-  // Persimpangan dibiarkan tetap berpotongan supaya bentuk peta tidak rusak.
-  const MIN_CLEAR = 25;
-  for (let pass = 0; pass < 24; pass++) {
+  // Radius tikungan minimum: aspal selebar ~16 m jadi patah/terlipat kalau tikungannya terlalu tajam
+  const MAX_TURN = 0.4; // radian per ~11 m => radius sekitar 27 m
+  const respace = () => {
+    const src = sampled.map((p) => ({ x: p.x, y: p.y, z: p.z }));
+    const cum = [0];
     for (let i = 0; i < n; i++) {
-      const a = sampled[i];
-      const aP = sampled[(i - 1 + n) % n];
-      const aN = sampled[(i + 1) % n];
-      const aLen = Math.hypot(aN.x - aP.x, aN.z - aP.z) || 1;
-      const tx = (aN.x - aP.x) / aLen;
-      const tz = (aN.z - aP.z) / aLen;
-      for (let j = i + 1; j < n; j++) {
-        if (Math.min(j - i, n - (j - i)) < 8) continue;
-        const b = sampled[j];
-        const dx = b.x - a.x;
-        const dz = b.z - a.z;
-        if (dx * dx + dz * dz >= MIN_CLEAR * MIN_CLEAR) continue;
-        const bP = sampled[(j - 1 + n) % n];
-        const bN = sampled[(j + 1) % n];
-        const bLen = Math.hypot(bN.x - bP.x, bN.z - bP.z) || 1;
-        if (Math.abs((tx * (bN.x - bP.x) + tz * (bN.z - bP.z)) / bLen) < 0.8) continue;
-        const side = -dx * tz + dz * tx;
-        const sign = side < -0.5 ? -1 : 1;
-        const push = (MIN_CLEAR - Math.abs(side)) * 0.4;
-        if (push <= 0) continue;
-        a.x += tz * sign * push;
-        a.z -= tx * sign * push;
-        b.x -= tz * sign * push;
-        b.z += tx * sign * push;
+      const p = src[i];
+      const q = src[(i + 1) % n];
+      cum.push(cum[i] + Math.hypot(q.x - p.x, q.z - p.z));
+    }
+    let seg = 0;
+    for (let k = 1; k < n; k++) {
+      const d = (k / n) * cum[n];
+      while (cum[seg + 1] < d) seg++;
+      const t = (d - cum[seg]) / Math.max(1e-6, cum[seg + 1] - cum[seg]);
+      const p = src[seg];
+      const q = src[(seg + 1) % n];
+      sampled[k].x = p.x + (q.x - p.x) * t;
+      sampled[k].y = p.y + (q.y - p.y) * t;
+      sampled[k].z = p.z + (q.z - p.z) * t;
+    }
+  };
+  // Pisah ruas menumpuk dan lenturkan tikungan bergantian
+  for (let round = 0; round < 2; round++) {
+    // Hanya pisahkan ruas yang SEJAJAR & menumpuk (pergi-pulang di jalan yang sama).
+    // Persimpangan dibiarkan tetap berpotongan supaya bentuk peta tidak rusak.
+    const MIN_CLEAR = 25;
+    for (let pass = 0; pass < 24; pass++) {
+      for (let i = 0; i < n; i++) {
+        const a = sampled[i];
+        const aP = sampled[(i - 1 + n) % n];
+        const aN = sampled[(i + 1) % n];
+        const aLen = Math.hypot(aN.x - aP.x, aN.z - aP.z) || 1;
+        const tx = (aN.x - aP.x) / aLen;
+        const tz = (aN.z - aP.z) / aLen;
+        for (let j = i + 1; j < n; j++) {
+          if (Math.min(j - i, n - (j - i)) < 8) continue;
+          const b = sampled[j];
+          const dx = b.x - a.x;
+          const dz = b.z - a.z;
+          if (dx * dx + dz * dz >= MIN_CLEAR * MIN_CLEAR) continue;
+          const bP = sampled[(j - 1 + n) % n];
+          const bN = sampled[(j + 1) % n];
+          const bLen = Math.hypot(bN.x - bP.x, bN.z - bP.z) || 1;
+          if (Math.abs((tx * (bN.x - bP.x) + tz * (bN.z - bP.z)) / bLen) < 0.8) continue;
+          const side = -dx * tz + dz * tx;
+          const sign = side < -0.5 ? -1 : 1;
+          const push = (MIN_CLEAR - Math.abs(side)) * 0.4;
+          if (push <= 0) continue;
+          a.x += tz * sign * push;
+          a.z -= tx * sign * push;
+          b.x -= tz * sign * push;
+          b.z += tx * sign * push;
+        }
+      }
+      smooth(1);
+    }
+
+    for (let pass = 0; pass < 400; pass++) {
+      respace();
+      const mark = new Set<number>();
+      for (let i = 0; i < n; i++) {
+        const a = sampled[(i - 1 + n) % n];
+        const c = sampled[i];
+        const b = sampled[(i + 1) % n];
+        const t = Math.atan2(b.x - c.x, b.z - c.z) - Math.atan2(c.x - a.x, c.z - a.z);
+        if (Math.abs(Math.atan2(Math.sin(t), Math.cos(t))) > MAX_TURN) {
+          for (let o = -3; o <= 3; o++) mark.add((i + o + n) % n);
+        }
+      }
+      if (mark.size === 0) break;
+      const tmp = sampled.map((p) => ({ x: p.x, z: p.z }));
+      for (const i of mark) {
+        const prev = tmp[(i - 1 + n) % n];
+        const next = tmp[(i + 1) % n];
+        sampled[i].x = tmp[i].x * 0.5 + (prev.x + next.x) * 0.25;
+        sampled[i].z = tmp[i].z * 0.5 + (prev.z + next.z) * 0.25;
       }
     }
-    smooth(1);
   }
 
   // 4) Clamp longitudinal elevation gradient across the closed loop (max 5.5% smooth highway grade)

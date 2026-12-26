@@ -282,15 +282,13 @@ export function createProceduralTextures(anisotropy: number): ProceduralTextureP
     rrCtx.fillRect(laneCenter - 46, 0, 24, 512);
     rrCtx.fillRect(laneCenter + 22, 0, 24, 512);
   }
-  for (let i = 0; i < 650; i++) {
-    const x = (i * 113) % 512;
-    const y = (i * 227) % 512;
-    const rad = 10 + (i % 26);
-    const shade = 95 + (i % 120);
-    rrCtx.fillStyle = `rgba(${shade},${shade},${shade},0.45)`;
-    rrCtx.beginPath();
-    rrCtx.arc(x, y, rad, 0, Math.PI * 2);
-    rrCtx.fill();
+  // Butiran halus saja: lingkaran besar membuat aspal terlihat seperti batu bulat
+  for (let i = 0; i < 9000; i++) {
+    const x = (i * 113 + (i >> 9) * 37) % 512;
+    const y = (i * 227 + (i >> 9) * 91) % 512;
+    const shade = 195 + (i % 30);
+    rrCtx.fillStyle = `rgb(${shade},${shade},${shade})`;
+    rrCtx.fillRect(x, y, 2, 2);
   }
   const roadRoughness = finalizeTexture(rrC, anisotropy, false, 1, 1);
 
