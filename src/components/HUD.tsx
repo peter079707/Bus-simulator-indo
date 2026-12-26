@@ -241,19 +241,24 @@ export function HUD({
     };
   }, []);
 
+  const onTouchControlRef = useRef(onTouchControl);
+  const onWheelSteerRef = useRef(onWheelSteer);
+  onTouchControlRef.current = onTouchControl;
+  onWheelSteerRef.current = onWheelSteer;
+
   // Ensure pedals/wheel never stay stuck after app switch, notification shade, or unmount on Android
   useEffect(() => {
     const releaseAllTouch = () => {
       (['left', 'right', 'gas', 'brake'] as const).forEach((key) => {
         if (activePointersRef.current[key].size > 0) {
           activePointersRef.current[key].clear();
-          onTouchControl(key, false);
+          onTouchControlRef.current(key, false);
         }
       });
       wheelDragRef.current = { active: false, pointerId: null, lastAngle: 0, deg: 0 };
       setWheelDeg(0);
       setDraggingWheel(false);
-      onWheelSteer(0);
+      onWheelSteerRef.current(0);
     };
     const onVisibility = () => {
       if (document.hidden) releaseAllTouch();
@@ -265,7 +270,7 @@ export function HUD({
       document.removeEventListener('visibilitychange', onVisibility);
       releaseAllTouch();
     };
-  }, [onTouchControl, onWheelSteer]);
+  }, []);
 
   // Reset wheel angle cleanly when switching away from wheel mode
   useEffect(() => {

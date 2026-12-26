@@ -32,6 +32,7 @@ import {
   type TrafficDensityMode,
   type WeatherType,
 } from '../game/types';
+import { PWAInstallButton } from './PWAInstall';
 
 interface PauseModalProps {
   hud: HudSnapshot;
@@ -110,7 +111,8 @@ export function PauseModal({
               </span> · {hud.routeTitle}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <PWAInstallButton compact />
             <button
               onClick={onOpenGarage}
               className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3.5 py-2 text-xs font-medium text-white hover:bg-white/10"

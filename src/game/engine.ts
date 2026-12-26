@@ -2512,15 +2512,24 @@ export class TrayekEropaEngine {
                     (this.keys.arrowright || this.keys.d || this.touch.right ? 1 : 0);
 
       const rawGas = Math.max(kGas, gp.gas);
+      const inReverse = this.manualGear ? this.gearIndex === -1 : this.autoDriveMode === 'R';
+      const inNeutral = this.manualGear ? this.gearIndex === 0 : this.autoDriveMode === 'N';
       if (rawGas > 0.1 && !this.engineOn && !this.engineStarting && this.starterHintCooldown <= 0) {
         this.starterHintCooldown = 2.6;
         this.toast('Nyalakan mesin dulu lewat tombol Starter!', 'warning');
+      } else if (rawGas > 0.1 && this.doorsOpen && this.airBrakeHintCooldown <= 0) {
+        this.airBrakeHintCooldown = 2.4;
+        this.toast('Tutup pintu bus dulu sebelum jalan!', 'warning');
       } else if (rawGas > 0.1 && this.airBrake && this.airBrakeHintCooldown <= 0) {
         this.airBrakeHintCooldown = 2.4;
         this.toast('Lepas Rem Angin terlebih dahulu untuk jalan!', 'warning');
+      } else if (rawGas > 0.1 && inNeutral && this.airBrakeHintCooldown <= 0) {
+        this.airBrakeHintCooldown = 2.4;
+        this.toast('Pindahkan gigi dari N ke D (Maju) atau R (Mundur)!', 'warning');
+      } else if (rawGas > 0.1 && curFuel <= 0.2 && this.airBrakeHintCooldown <= 0) {
+        this.airBrakeHintCooldown = 2.8;
+        this.toast('BBM habis! Isi ulang di SPBU atau buka Garasi.', 'danger');
       }
-      const inReverse = this.manualGear ? this.gearIndex === -1 : this.autoDriveMode === 'R';
-      const inNeutral = this.manualGear ? this.gearIndex === 0 : this.autoDriveMode === 'N';
       const gas = this.engineOn && !this.doorsOpen && curFuel > 0.2 ? rawGas : 0;
       const driveGas = this.airBrake || inNeutral ? 0 : gas;
       const brk = Math.max(kBrk, gp.brake);

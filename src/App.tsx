@@ -3,6 +3,7 @@ import { GarageModal } from './components/GarageModal';
 import { GpsMapModal } from './components/GpsMapModal';
 import { HUD } from './components/HUD';
 import { PauseModal } from './components/PauseModal';
+import { OfflineIndicator } from './components/PWAInstall';
 import { TitleScreen } from './components/TitleScreen';
 import { TrayekEropaEngine } from './game/engine';
 import { createDefaultSave } from './game/storage';
@@ -99,6 +100,10 @@ export default function App() {
     engineRef.current?.setWheelSteer(val);
   }, []);
 
+  const handleTouchControl = useCallback((c: 'left' | 'right' | 'gas' | 'brake', a: boolean) => {
+    engineRef.current?.setTouchControl(c, a);
+  }, []);
+
   // Keep keyboard shortcuts synced with React UI mode
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -169,7 +174,7 @@ export default function App() {
           onRest={(isRm) => engineRef.current?.restAndSleep(isRm)}
           onWheelSteer={handleWheelSteer}
           onToggleSteerMode={handleToggleSteerMode}
-          onTouchControl={(c, a) => engineRef.current?.setTouchControl(c, a)}
+          onTouchControl={handleTouchControl}
         />
       )}
 
@@ -239,6 +244,7 @@ export default function App() {
           onResetProgress={() => engineRef.current?.resetProgress()}
         />
       )}
+      <OfflineIndicator />
     </div>
   );
 }

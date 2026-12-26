@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Gamepad2, MapPin, Play, Route, Warehouse } from 'lucide-react';
 import { RIAU_ROUTE_LIST } from '../game/osrm';
 import { formatRp, type MissionMode, type SaveData } from '../game/types';
+import { PWAInstallButton } from './PWAInstall';
 
 interface TitleScreenProps {
   save: SaveData;
@@ -127,6 +128,8 @@ export function TitleScreen({ save, gamepadConnected, onStart, onOpenGarage }: T
             <Warehouse size={17} />
             <span>Garasi & Modif</span>
           </button>
+
+          <PWAInstallButton />
         </div>
 
         {/* Clean unboxed career metadata */}
