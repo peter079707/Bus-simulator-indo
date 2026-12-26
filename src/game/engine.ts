@@ -252,7 +252,7 @@ export class TrayekEropaEngine {
   // Mission / POI state
   private nextPoiIdx = 1; // 0 is Pool Depo, start heading to first stop
   private passengers = 8;
-  private stopTimeLeft = 90;
+  private stopTimeLeft = 195;
   private stopServed = false;
   private stopServiceTimer = 0;
   private boardingCount = 0;
@@ -514,7 +514,7 @@ export class TrayekEropaEngine {
     this.engineOn = false;
     this.engineStarting = false;
     this.starterTimer = 0;
-    this.stopTimeLeft = def.mode === 'akap' ? 120 : 85;
+    this.stopTimeLeft = def.mode === 'akap' ? 260 : 190;
     this.placeBusAtPool();
     this.updatePoiBeacons();
     this.updateLedToNextPoi();
@@ -1291,7 +1291,7 @@ export class TrayekEropaEngine {
     this.stopServiceTimer = 0;
     this.boardingCount = 0;
     this.alightingCount = 0;
-    this.stopTimeLeft = this.missionMode === 'akap' ? 120 : 85;
+    this.stopTimeLeft = this.missionMode === 'akap' ? 260 : 190;
     this.updatePoiBeacons();
     this.updateLedToNextPoi();
   }
@@ -1418,7 +1418,7 @@ export class TrayekEropaEngine {
     this.nextPoiIdx = idx;
     this.stopServed = false;
     this.stopServiceTimer = 0;
-    this.stopTimeLeft = this.missionMode === 'akap' ? 120 : 85;
+    this.stopTimeLeft = this.missionMode === 'akap' ? 260 : 190;
     this.updatePoiBeacons();
     this.updateLedToNextPoi();
     this.audio.playBlinkerClick(true);
@@ -1891,7 +1891,7 @@ export class TrayekEropaEngine {
     this.engineOn = false;
     this.engineStarting = false;
     this.starterTimer = 0;
-    this.stopTimeLeft = this.missionMode === 'akap' ? 120 : 85;
+    this.stopTimeLeft = this.missionMode === 'akap' ? 260 : 190;
     this.sessionEarnings = 0;
     this.sessionFines = 0;
     this.sessionStops = 0;
@@ -2417,6 +2417,10 @@ export class TrayekEropaEngine {
       laneOff: c.laneOff,
       speed: c.speed,
       length: c.length,
+      x: c.group.position.x,
+      z: c.group.position.z,
+      hx: Math.sin(c.smoothYaw),
+      hz: Math.cos(c.smoothYaw),
     }));
 
     const carBrakingFlags: boolean[] = new Array(this.cars.length).fill(false);
@@ -2433,7 +2437,12 @@ export class TrayekEropaEngine {
       c.passCooldown = Math.max(0, c.passCooldown - dt);
       c.damageTimer = Math.max(0, c.damageTimer - dt);
 
-      const vMax = c.maxSpeed * trafficSpeedScale * weatherSpeedScale;
+      // Pelan di tikungan: batasi kecepatan sesuai lengkung jalan ~18 m di depan
+      const yawNow = this.world.sampleAt(c.u).yaw;
+      const yawNext = this.world.sampleAt(c.u + (c.dir * 18) / L).yaw;
+      const bend = Math.abs(Math.atan2(Math.sin(yawNext - yawNow), Math.cos(yawNext - yawNow)));
+      const vCurve = Math.sqrt((2.0 * 18) / Math.max(0.05, bend));
+      const vMax = Math.max(3.5, Math.min(vCurve, c.maxSpeed * trafficSpeedScale * weatherSpeedScale));
       const carHalfW = c.length > 5.5 ? 1.15 : 1.0;
 
       // 1) Nearest leader vehicle ahead along the spline (zero false braking on curves!)
@@ -2451,6 +2460,28 @@ export class TrayekEropaEngine {
         if (bumperGap > -2.5 && bumperGap < bestGap) {
           bestGap = Math.max(0.05, bumperGap);
           leaderSpeed = o.dir === c.dir ? o.speed : -o.speed;
+        }
+      }
+
+      // 1b) Persimpangan: beri jalan ke kendaraan dari ruas lain (tidak saling tembus)
+      c.stoppedTime = c.speed < 0.3 ? c.stoppedTime + dt : 0;
+      const me = snap[i];
+      for (let j = 0; j < snap.length; j++) {
+        const o = snap[j];
+        if (j === i || !o.active) continue;
+        if (Math.abs(me.hx * o.hx + me.hz * o.hz) > 0.7) continue; // searah/berlawanan: sudah diatur lajur
+        const rx = o.x - me.x;
+        const rz = o.z - me.z;
+        const ahead = rx * me.hx + rz * me.hz;
+        const side = Math.abs(rx * me.hz - rz * me.hx);
+        if (ahead <= 0 || ahead > 16 || side > 3.2) continue;
+        const otherSeesMe = -(rx * o.hx + rz * o.hz) > 0 && Math.abs(rx * o.hz - rz * o.hx) <= 3.2;
+        // Kalau sama-sama saling tunggu, yang nomornya kecil jalan dulu (anti macet total)
+        if (otherSeesMe && i < j && c.stoppedTime > 2) continue;
+        const gap = Math.max(0.05, ahead - c.length * 0.5 - 2);
+        if (gap < bestGap) {
+          bestGap = gap;
+          leaderSpeed = 0;
         }
       }
 
@@ -2834,7 +2865,7 @@ export class TrayekEropaEngine {
       const steerInput =
         Math.abs(gp.steer) > 0.05
           ? gp.steer
-          : Math.abs(this.wheelSteerInput) > 0.02
+          : Math.abs(this.wheelSteerInput) > 0.008
           ? this.wheelSteerInput
           : kTurn;
 
@@ -3056,8 +3087,10 @@ export class TrayekEropaEngine {
       this.speed = THREE.MathUtils.clamp(this.speed, -8.5, spec.topSpeed * (1 + mods.engineLevel * 0.08));
 
       // Balanced speed-sensitive steering curve (responsive on bends, steady on highway!)
-      const maxSteer = 0.52 / (1 + Math.abs(this.speed) * 0.058);
-      this.steerAngle = THREE.MathUtils.damp(this.steerAngle, steerInput * maxSteer, 6.2, dt);
+      const maxSteer = 0.62 / (1 + Math.abs(this.speed) * 0.058);
+      // Tombol/keyboard (nilai penuh -1/1) diputar bertahap; setir & stik analog tetap responsif
+      const steerRate = Math.abs(steerInput) === 1 && steerInput === kTurn ? 3.0 : 7.0;
+      this.steerAngle = THREE.MathUtils.damp(this.steerAngle, steerInput * maxSteer, steerRate, dt);
       const yawRate = (this.speed * Math.tan(this.steerAngle)) / spec.wheelbase;
       const yawDelta = yawRate * dt;
       this.heading += yawDelta;
@@ -3419,7 +3452,7 @@ export class TrayekEropaEngine {
       w.spin.rotation.x += (this.speed * dt) / 0.53;
       if (w.isFront) w.pivot.rotation.y = this.steerAngle;
     });
-    this.bus.steeringWheel.rotation.z = -this.steerAngle * 6.5;
+    this.bus.steeringWheel.rotation.z = -this.steerAngle * 10;
 
     // Animated 3D interior levers & floor pedals
     this.bus.airBrakeLever.rotation.x = THREE.MathUtils.damp(

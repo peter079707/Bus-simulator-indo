@@ -112,7 +112,7 @@ export interface BuiltWorld {
 export const ROAD_DECK_Y = 0.04;
 export const SIDEWALK_Y = 0.16;
 
-const SAMPLE_COUNT = 960;
+const SAMPLE_COUNT = 2112; // 960 x skala peta 2.2, jarak antar sampel tetap
 
 function lerpAngle(a: number, b: number, t: number): number {
   const diff = Math.atan2(Math.sin(b - a), Math.cos(b - a));
@@ -320,6 +320,9 @@ export function buildWorld(
       const outerY = baseFlat + Math.sin(x * 0.011) * Math.cos(z * 0.013) * 0.55;
       y = (roadY - 0.36) * (1 - sm) + outerY * sm;
     }
+
+    // Jangan gali sungai di bawah ruas jalan lain yang bukan jembatan
+    if (dist <= 14 && !isOnBridge(bestI / SAMPLE_COUNT)) return y;
 
     // Carve smooth river channel perpendicular beneath bridge center (width ~64m)
     const alongBridge = (x - bridgeMidSample.point.x) * riverFwdX + (z - bridgeMidSample.point.z) * riverFwdZ;
@@ -615,7 +618,7 @@ export function buildWorld(
       if (isOnBridge(u)) continue;
       const nearPoi = route.pois.some((p) => {
         const d = Math.abs(p.u - u);
-        return d < 0.05 || d > 0.95;
+        return d < 0.025 || d > 0.975;
       });
       if (nearPoi) continue;
       const s = samples[i];
@@ -741,7 +744,7 @@ export function buildWorld(
     const s = samples[i];
     const nearPoi = route.pois.some((p) => {
       const d = Math.abs(p.u - u);
-      return d < 0.05 || d > 0.95;
+      return d < 0.025 || d > 0.975;
     });
 
     for (const sideMul of [-1, 1]) {
@@ -832,7 +835,7 @@ export function buildWorld(
     if (isOnBridge(u)) continue;
     const nearPoi = route.pois.some((p) => {
       const d = Math.abs(p.u - u);
-      return d < 0.06 || d > 0.94;
+      return d < 0.03 || d > 0.97;
     });
     if (nearPoi) continue;
 
@@ -1191,7 +1194,7 @@ export function buildWorld(
       if (isOnBridge(uTry)) continue;
       const nearPoi = route.pois.some((p) => {
         const d = Math.abs(p.u - uTry);
-        return d < 0.05 || d > 0.95;
+        return d < 0.025 || d > 0.975;
       });
       if (nearPoi) continue;
       const s = sampleAt(uTry);
@@ -1217,7 +1220,7 @@ export function buildWorld(
   // Background tropical oil-palm & forest belt (authentic Riau silhouette!)
   for (let i = 0; i < 96; i++) {
     const a = (i / 96) * Math.PI * 2;
-    const rad = 285 + ((i * 53) % 120);
+    const rad = 285 + ((i * 53) % 520);
     const tx = Math.cos(a) * rad;
     const tz = Math.sin(a) * rad;
     if (findClosest(tx, tz).distSq < 900) continue;
@@ -1653,6 +1656,7 @@ export function buildWorld(
     getTerrainY,
     isOnBridge,
     updateStreaming(playerX: number, playerZ: number) {
+      skyDome.position.set(playerX, 0, playerZ); // langit ikut bus di peta yang lebih luas
       for (let i = 0; i < streamItems.length; i++) {
         const it = streamItems[i];
         const dx = it.x - playerX;

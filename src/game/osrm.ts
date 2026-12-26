@@ -1064,6 +1064,56 @@ function buildSmoothOfflineGeo(waypoints: Waypoint[]): [number, number][] {
 
 const liveRouteCache = new Map<string, RouteData>();
 
+// Pengali ukuran dunia: jalan lebih panjang, tikungan lebih mirip bentuk aslinya
+export const MAP_SCALE = 2.2;
+
+// Buang ruas "masuk lalu putar balik" (efek titik singgah OSRM), lalu samakan jarak antar titik
+// supaya posisi halte, nama jalan, dan peta GPS sejajar dengan jalan 3D.
+function cleanGeo(coords: [number, number][]): [number, number][] {
+  if (coords.length < 4) return coords;
+  const mLat = 110540;
+  const mLon = 111320 * Math.cos((coords[0][1] * Math.PI) / 180);
+  const dist = (a: [number, number], b: [number, number]) =>
+    Math.hypot((a[0] - b[0]) * mLon, (a[1] - b[1]) * mLat);
+
+  const resample = (src: [number, number][], stepM: number): [number, number][] => {
+    const out: [number, number][] = [src[0]];
+    let need = stepM;
+    for (let i = 1; i <= src.length; i++) {
+      let a = src[i - 1];
+      const b = src[i % src.length];
+      let d = dist(a, b);
+      while (d >= need) {
+        const t = need / d;
+        a = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        out.push(a);
+        d -= need;
+        need = stepM;
+      }
+      need -= d;
+    }
+    if (out.length > 2 && dist(out[0], out[out.length - 1]) < stepM * 0.5) out.pop();
+    return out;
+  };
+
+  const fine = resample(coords, 12);
+  const kept: [number, number][] = [];
+  for (let i = 0; i < fine.length; i++) {
+    kept.push(fine[i]);
+    // Cari titik terjauh (maks. ~1,4 km ruas) yang kembali ke tempat yang sama
+    for (let j = Math.min(fine.length - 1, i + 120); j > i + 6; j--) {
+      if (dist(fine[i], fine[j]) < 22) {
+        i = j;
+        break;
+      }
+    }
+  }
+  if (kept.length < 16) return coords;
+  let total = 0;
+  for (let i = 0; i < kept.length; i++) total += dist(kept[i], kept[(i + 1) % kept.length]);
+  return resample(kept, total / 700);
+}
+
 function projectGeoToWorld(
   coords: [number, number][], // [lon, lat]
   targetRadius: number,
@@ -1095,7 +1145,7 @@ function projectGeoToWorld(
   for (const p of raw) {
     maxExt = Math.max(maxExt, Math.abs(p.x), Math.abs(p.z));
   }
-  const scale = targetRadius / maxExt;
+  const scale = (targetRadius * MAP_SCALE) / maxExt;
 
   // Normalize base elevation so every route hugs terrain naturally instead of floating high in the air
   const rawElevs = waypoints.map((w) => w.elev);
@@ -1119,100 +1169,72 @@ function projectGeoToWorld(
     };
   });
 
-  // Resample up to 140 evenly spaced points for silky-smooth turns (minimum 12m spacing)
-  const maxPts = 140;
-  const minDistSq = 12 * 12;
-  const step = Math.max(1, out.length / maxPts);
+  // Titik jalan tiap ~11 m (bentuk tikungan OSRM tetap terjaga)
+  let perim = 0;
+  for (let i = 0; i < out.length; i++) {
+    const p = out[i];
+    const q = out[(i + 1) % out.length];
+    perim += Math.hypot(q.x - p.x, q.z - p.z);
+  }
+  const n = Math.max(60, Math.min(520, Math.round(perim / 11)));
   const sampled: { x: number; y: number; z: number }[] = [];
-  for (let i = 0; i < out.length; i += step) {
-    const pt = out[Math.floor(i)];
-    if (sampled.length === 0) {
-      sampled.push({ x: pt.x, y: pt.y, z: pt.z });
-    } else {
-      const prev = sampled[sampled.length - 1];
-      if ((pt.x - prev.x) ** 2 + (pt.z - prev.z) ** 2 >= minDistSq) {
-        sampled.push({ x: pt.x, y: pt.y, z: pt.z });
-      }
-    }
-  }
-  if (sampled.length > 4) {
-    const first = sampled[0];
-    const last = sampled[sampled.length - 1];
-    if ((last.x - first.x) ** 2 + (last.z - first.z) ** 2 < minDistSq) {
-      sampled.pop();
-    }
+  for (let k = 0; k < n; k++) {
+    const f = (k / n) * out.length;
+    const i0 = Math.floor(f) % out.length;
+    const p = out[i0];
+    const q = out[(i0 + 1) % out.length];
+    const t = f - Math.floor(f);
+    sampled.push({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t, z: p.z + (q.z - p.z) * t });
   }
 
-  const n = sampled.length;
-  if (n < 6) return sampled;
-
-  // 1) Multi-pass closed-loop Laplacian smoothing eliminates jagged OSRM kinks first
-  for (let pass = 0; pass < 5; pass++) {
-    const tmp = sampled.map((p) => ({ x: p.x, y: p.y, z: p.z }));
-    for (let i = 0; i < n; i++) {
-      const prev = tmp[(i - 1 + n) % n];
-      const cur = tmp[i];
-      const next = tmp[(i + 1) % n];
-      sampled[i].x = prev.x * 0.22 + cur.x * 0.56 + next.x * 0.22;
-      sampled[i].z = prev.z * 0.22 + cur.z * 0.56 + next.z * 0.22;
-      sampled[i].y = prev.y * 0.28 + cur.y * 0.44 + next.y * 0.28;
-    }
-  }
-
-  // 2) Separate self-overlapping out-and-back AKAP corridors AFTER smoothing so road ribbons NEVER overlap or hide cars!
-  const separateLoop = (minClear: number, passes: number) => {
-    const skipWindow = Math.max(4, Math.min(7, Math.floor(n * 0.08)));
+  const smooth = (passes: number) => {
     for (let pass = 0; pass < passes; pass++) {
+      const tmp = sampled.map((p) => ({ x: p.x, y: p.y, z: p.z }));
       for (let i = 0; i < n; i++) {
-        for (let j = i + 1; j < n; j++) {
-          const ringDiff = Math.min(j - i, n - (j - i));
-          if (ringDiff < skipWindow) continue;
-          const a = sampled[i];
-          const b = sampled[j];
-          const dx = b.x - a.x;
-          const dz = b.z - a.z;
-          const dSq = dx * dx + dz * dz;
-          if (dSq < minClear * minClear) {
-            const d = Math.sqrt(dSq);
-            let nx: number;
-            let nz: number;
-            if (d > 0.01) {
-              nx = dx / d;
-              nz = dz / d;
-            } else {
-              const prev = sampled[(i - 1 + n) % n];
-              const next = sampled[(i + 1) % n];
-              const tx = next.x - prev.x;
-              const tz = next.z - prev.z;
-              const tLen = Math.hypot(tx, tz) || 1;
-              nx = -tz / tLen;
-              nz = tx / tLen;
-            }
-            const push = (minClear - d) * 0.52;
-            a.x -= nx * push;
-            a.z -= nz * push;
-            b.x += nx * push;
-            b.z += nz * push;
-          }
-        }
+        const prev = tmp[(i - 1 + n) % n];
+        const cur = tmp[i];
+        const next = tmp[(i + 1) % n];
+        sampled[i].x = prev.x * 0.22 + cur.x * 0.56 + next.x * 0.22;
+        sampled[i].z = prev.z * 0.22 + cur.z * 0.56 + next.z * 0.22;
+        sampled[i].y = prev.y * 0.28 + cur.y * 0.44 + next.y * 0.28;
       }
     }
   };
-  separateLoop(42, 18);
+  smooth(3);
 
-  // 3) Gentle finishing smooth pass + strict final separation guarantee (zero bow-ties & zero overlapping roads!)
-  for (let pass = 0; pass < 2; pass++) {
-    const tmp = sampled.map((p) => ({ x: p.x, y: p.y, z: p.z }));
+  // Hanya pisahkan ruas yang SEJAJAR & menumpuk (pergi-pulang di jalan yang sama).
+  // Persimpangan dibiarkan tetap berpotongan supaya bentuk peta tidak rusak.
+  const MIN_CLEAR = 25;
+  for (let pass = 0; pass < 24; pass++) {
     for (let i = 0; i < n; i++) {
-      const prev = tmp[(i - 1 + n) % n];
-      const cur = tmp[i];
-      const next = tmp[(i + 1) % n];
-      sampled[i].x = prev.x * 0.18 + cur.x * 0.64 + next.x * 0.18;
-      sampled[i].z = prev.z * 0.18 + cur.z * 0.64 + next.z * 0.18;
-      sampled[i].y = prev.y * 0.25 + cur.y * 0.5 + next.y * 0.25;
+      const a = sampled[i];
+      const aP = sampled[(i - 1 + n) % n];
+      const aN = sampled[(i + 1) % n];
+      const aLen = Math.hypot(aN.x - aP.x, aN.z - aP.z) || 1;
+      const tx = (aN.x - aP.x) / aLen;
+      const tz = (aN.z - aP.z) / aLen;
+      for (let j = i + 1; j < n; j++) {
+        if (Math.min(j - i, n - (j - i)) < 8) continue;
+        const b = sampled[j];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        if (dx * dx + dz * dz >= MIN_CLEAR * MIN_CLEAR) continue;
+        const bP = sampled[(j - 1 + n) % n];
+        const bN = sampled[(j + 1) % n];
+        const bLen = Math.hypot(bN.x - bP.x, bN.z - bP.z) || 1;
+        if (Math.abs((tx * (bN.x - bP.x) + tz * (bN.z - bP.z)) / bLen) < 0.8) continue;
+        const side = -dx * tz + dz * tx;
+        const sign = side < -0.5 ? -1 : 1;
+        const push = (MIN_CLEAR - Math.abs(side)) * 0.4;
+        if (push <= 0) continue;
+        a.x += tz * sign * push;
+        a.z -= tx * sign * push;
+        b.x -= tz * sign * push;
+        b.z += tx * sign * push;
+      }
     }
+    smooth(1);
   }
-  separateLoop(36, 10);
 
   // 4) Clamp longitudinal elevation gradient across the closed loop (max 5.5% smooth highway grade)
   const maxGrade = 0.055;
@@ -1373,7 +1395,7 @@ export function getFallbackRoute(modeOrId: MissionMode | string): RouteData {
   const def = resolveRouteDef(modeOrId);
   const cached = liveRouteCache.get(def.id);
   if (cached) return cached;
-  const geoCoords = def.offlineGeo ?? buildSmoothOfflineGeo(def.waypoints);
+  const geoCoords = cleanGeo(def.offlineGeo ?? buildSmoothOfflineGeo(def.waypoints));
   const snappedPois = snapPoisToCoords(def.pois, geoCoords);
   return {
     id: def.id,
@@ -1401,7 +1423,7 @@ export async function fetchOsrmRiauRoute(modeOrId: MissionMode | string): Promis
     .map((w) => `${w.lon.toFixed(5)},${w.lat.toFixed(5)}`)
     .join(';');
 
-  const url = `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson&steps=true`;
+  const url = `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson&steps=true&continue_straight=true`;
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 8500);
 
@@ -1423,7 +1445,7 @@ export async function fetchOsrmRiauRoute(modeOrId: MissionMode | string): Promis
       return fallback;
     }
 
-    const trimmed = coords.length > 2 ? coords.slice(0, -1) : coords;
+    const trimmed = cleanGeo(coords.length > 2 ? coords.slice(0, -1) : coords);
     const worldPoints = projectGeoToWorld(trimmed, def.targetRadius, def.waypoints);
     if (worldPoints.length < 12) return fallback;
 
