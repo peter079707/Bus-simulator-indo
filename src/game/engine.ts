@@ -8,6 +8,7 @@ import { fetchOsrmRiauRoute, getFallbackRoute, getGeoAtU, getStreetNameAtU, reso
 import { buildDailyPiket } from './piket';
 import { clearSaveData, loadSaveData, persistSaveData } from './storage';
 import { createProceduralTextures, type ProceduralTexturePack } from './textures';
+import { TRAFFIC_VEHICLE_CATALOG, buildCatalogNpc } from './catalogAssets';
 import {
   BUS_SPECS,
   CAMERA_LABELS,
@@ -44,7 +45,7 @@ import { buildWorld, ROAD_DECK_Y, SIDEWALK_Y, type BuiltWorld, type PoiNode } fr
 const TRAFFIC_COUNTS: Record<TrafficDensityMode, number> = {
   sepi: 6,
   normal: 16,
-  padat: 34,
+  padat: 39,
 };
 
 interface TrafficCar {
@@ -77,6 +78,7 @@ interface TrafficCar {
   npcAccent?: string;
   npcStopTimer?: number;
   npcStopCooldown?: number;
+  npcWaitAtStop?: number;
 }
 
 interface AmbientWalker {
@@ -826,7 +828,7 @@ export class TrayekEropaEngine {
       2,
     );
 
-    const npcBusIndices = [2, 10, 18, 26];
+    const npcBusIndices = [3, 12, 22, 32];
     const busBodyShape = new THREE.Shape();
     busBodyShape.moveTo(-5.2, 0.44);
     busBodyShape.lineTo(5.1, 0.44);
@@ -839,27 +841,44 @@ export class TrayekEropaEngine {
     busBodyShape.closePath();
     const npcBusBodyGeo = extrudeProfileCenteredX(busBodyShape, 2.42, 0.14, 0.1, 3);
     const ledSignMat = new THREE.MeshBasicMaterial({ color: '#facc15' });
+    const riderSkinMat = new THREE.MeshStandardMaterial({ color: '#e8be9e', roughness: 0.65 });
+    const helmetColors = ['#111827', '#f8fafc', '#dc2626', '#2563eb', '#f59e0b', '#16a34a'];
 
-    const count = 34;
+    let catalogIdx = 0;
+    const count = 39;
     for (let i = 0; i < count; i++) {
       const g = new THREE.Group();
       g.rotation.order = 'YXZ';
       const npcSlot = npcBusIndices.indexOf(i);
       const isNpcBus = npcSlot >= 0;
       const colleague = isNpcBus ? this.dailyPiket.colleagues[npcSlot % this.dailyPiket.colleagues.length] : null;
-      const isTruck = !isNpcBus && i % 7 === 5;
-      const isVan = !isNpcBus && !isTruck && i % 4 === 3;
+      const vDef = !isNpcBus ? TRAFFIC_VEHICLE_CATALOG[catalogIdx++ % TRAFFIC_VEHICLE_CATALOG.length] : null;
+      const isMoto = !isNpcBus && vDef?.category === 'moto';
+      const isPickup = !isNpcBus && vDef?.kind === 'pickup';
+      const isTruck = !isNpcBus && vDef?.category === 'truck' && !isPickup;
+      const isSuvOrVan = !isNpcBus && !!vDef && ['suv', 'mpv', 'offroad_box', 'hatch'].includes(vDef.kind);
+      const isSporty = !isNpcBus && !!vDef && ['sports', 'muscle'].includes(vDef.kind);
       const mat = isNpcBus && colleague
         ? new THREE.MeshStandardMaterial({ color: colleague.liveryHex, roughness: 0.22, metalness: 0.42 })
-        : bodyMatCache[i % bodyMatCache.length];
-      const vLen = isNpcBus ? 10.8 : isTruck ? 6.6 : isVan ? 4.8 : 4.35;
+        : vDef
+          ? new THREE.MeshStandardMaterial({
+              color: vDef.color,
+              roughness: isSporty || vDef.kind === 'luxury_sedan' ? 0.16 : 0.28,
+              metalness: isSporty || vDef.kind === 'ev_sedan' || vDef.kind === 'truck_ev' ? 0.55 : 0.35,
+            })
+          : bodyMatCache[i % bodyMatCache.length];
+      const accentMatV = new THREE.MeshStandardMaterial({
+        color: vDef?.accent ?? '#1e293b',
+        roughness: 0.4,
+        metalness: 0.35,
+      });
+      const vLen = isNpcBus ? 10.8 : vDef ? vDef.length : 4.35;
       const wheels: THREE.Object3D[] = [];
 
       if (isNpcBus && colleague) {
         const body = new THREE.Mesh(npcBusBodyGeo, mat);
         body.castShadow = true;
         g.add(body);
-        // Panoramic tinted side windows + front windshield
         const sideGlass = new THREE.Mesh(new THREE.BoxGeometry(2.58, 1.02, 8.85), glassMat);
         sideGlass.position.set(0, 2.18, -0.15);
         g.add(sideGlass);
@@ -867,15 +886,12 @@ export class TrayekEropaEngine {
         frontGlass.position.set(0, 2.12, 5.26);
         frontGlass.rotation.x = -0.12;
         g.add(frontGlass);
-        // Glowing PO LED destination board on front brow
         const ledBoard = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.24, 0.12), ledSignMat);
         ledBoard.position.set(0, 2.94, 5.25);
         g.add(ledBoard);
-        // Roof AC pod
         const acPod = new THREE.Mesh(new THREE.BoxGeometry(1.65, 0.34, 3.2), cargoMat);
         acPod.position.set(0, 3.42, 0.4);
         g.add(acPod);
-        // Accent stripe along coach flanks
         const stripe = new THREE.Mesh(
           new THREE.BoxGeometry(2.62, 0.22, 10.1),
           new THREE.MeshBasicMaterial({ color: colleague.accentHex }),
@@ -889,11 +905,86 @@ export class TrayekEropaEngine {
             wheels.push(w);
           }
         }
-      } else if (isTruck) {
+      } else if (isMoto && vDef) {
+        // Compact 2-wheel motorcycle silhouette with stylized helmeted rider
+        const wScale = vDef.kind === 'moto_adv' ? 0.94 : vDef.kind === 'moto_cruiser' ? 0.9 : 0.82;
+        const wFront = makeWheel(0, 0.68, wScale);
+        const wRear = makeWheel(0, -0.68, wScale);
+        g.add(wFront, wRear);
+        wheels.push(wFront, wRear);
+
+        const chassisH = vDef.kind === 'moto_scooter' || vDef.kind === 'moto_vespa' ? 0.42 : 0.34;
+        const chassis = new THREE.Mesh(new THREE.BoxGeometry(0.42, chassisH, 1.32), mat);
+        chassis.position.set(0, 0.64, 0);
+        chassis.castShadow = true;
+        g.add(chassis);
+
+        if (vDef.kind === 'moto_sport' || vDef.kind === 'moto_adv' || vDef.kind === 'moto_ev') {
+          const fairing = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.46, 0.56), mat);
+          fairing.position.set(0, 0.9, 0.48);
+          fairing.rotation.x = 0.28;
+          const visor = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.22, 0.08), glassMat);
+          visor.position.set(0, 1.15, 0.62);
+          visor.rotation.x = -0.5;
+          g.add(fairing, visor);
+        } else if (vDef.kind === 'moto_vespa') {
+          const apron = new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.62, 0.2), mat);
+          apron.position.set(0, 0.82, 0.52);
+          g.add(apron);
+        }
+
+        const handleBar = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.05, 0.06), chromeMat);
+        handleBar.position.set(0, 1.06, 0.44);
+        g.add(handleBar);
+
+        const seat = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.12, 0.66), trimMat);
+        seat.position.set(0, 0.86, -0.18);
+        g.add(seat);
+
+        // Rider torso + helmet
+        const riderJacket = new THREE.Mesh(new THREE.CapsuleGeometry(0.18, 0.36, 4, 8), accentMatV);
+        riderJacket.position.set(0, 1.24, -0.12);
+        riderJacket.rotation.x = vDef.kind === 'moto_sport' ? 0.42 : 0.1;
+        const riderHead = new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 8), riderSkinMat);
+        riderHead.position.set(0, 1.62, vDef.kind === 'moto_sport' ? 0.04 : -0.06);
+        const helmet = new THREE.Mesh(
+          new THREE.SphereGeometry(0.18, 10, 8),
+          new THREE.MeshStandardMaterial({ color: helmetColors[i % helmetColors.length], roughness: 0.25, metalness: 0.3 }),
+        );
+        helmet.position.set(0, 1.65, vDef.kind === 'moto_sport' ? 0.05 : -0.06);
+        g.add(riderJacket, riderHead, helmet);
+      } else if (isPickup && vDef) {
+        // Double-cab 4x4 pickup (Hilux GR / Raptor R)
+        const lower = new THREE.Mesh(new THREE.BoxGeometry(1.98, 0.62, 5.15), mat);
+        lower.position.set(0, 0.82, 0);
+        lower.castShadow = true;
+        const cab = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.72, 2.05), mat);
+        cab.position.set(0, 1.46, 0.65);
+        cab.castShadow = true;
+        const cabGlass = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.52, 1.8), glassMat);
+        cabGlass.position.set(0, 1.48, 0.68);
+        const bedFloor = new THREE.Mesh(new THREE.BoxGeometry(1.82, 0.18, 2.2), trimMat);
+        bedFloor.position.set(0, 0.96, -1.35);
+        const rollBar = new THREE.Mesh(new THREE.BoxGeometry(1.74, 0.55, 0.14), trimMat);
+        rollBar.position.set(0, 1.38, -0.45);
+        const grille = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.36, 0.09), trimMat);
+        grille.position.set(0, 0.86, 2.58);
+        g.add(lower, cab, cabGlass, bedFloor, rollBar, grille);
+        for (const tx of [-0.94, 0.94]) {
+          for (const tz of [-1.52, 1.56]) {
+            const w = makeWheel(tx, tz, 1.16);
+            g.add(w);
+            wheels.push(w);
+          }
+        }
+      } else if (isTruck && vDef) {
+        const isEvSemi = vDef.kind === 'truck_ev';
+        const isDump = vDef.kind === 'truck_dump';
+        const is6x6 = vDef.kind === 'truck_6x6';
         const cab = new THREE.Mesh(truckCabGeo, mat);
         cab.castShadow = true;
         g.add(cab);
-        const fairing = new THREE.Mesh(truckFairingGeo, mat);
+        const fairing = new THREE.Mesh(truckFairingGeo, isEvSemi ? accentMatV : mat);
         g.add(fairing);
         const windshield = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.68, 0.09), glassMat);
         windshield.position.set(0, 1.72, 3.07);
@@ -902,17 +993,37 @@ export class TrayekEropaEngine {
         const grille = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.42, 0.08), trimMat);
         grille.position.set(0, 0.86, 3.24);
         g.add(grille);
-        const cargo = new THREE.Mesh(truckCargoGeo, i % 2 === 0 ? cargoMat : mat);
-        cargo.castShadow = true;
-        g.add(cargo);
+        if (isDump) {
+          const hopper = new THREE.Mesh(new THREE.BoxGeometry(2.18, 1.35, 4.1), accentMatV);
+          hopper.position.set(0, 1.48, -1.15);
+          hopper.castShadow = true;
+          g.add(hopper);
+        } else if (is6x6) {
+          const rigBox = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.85, 4.1), mat);
+          rigBox.position.set(0, 1.78, -1.15);
+          rigBox.castShadow = true;
+          const rack = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.14, 1.6), trimMat);
+          rack.position.set(0, 2.52, 2.05);
+          g.add(rigBox, rack);
+        } else {
+          const cargo = new THREE.Mesh(truckCargoGeo, vDef.kind === 'truck_wingbox' || isEvSemi ? accentMatV : cargoMat);
+          cargo.castShadow = true;
+          g.add(cargo);
+          const sideBand = new THREE.Mesh(
+            new THREE.BoxGeometry(2.28, 0.24, 3.8),
+            new THREE.MeshBasicMaterial({ color: isEvSemi ? '#38bdf8' : vDef.color }),
+          );
+          sideBand.position.set(0, 1.75, -1.1);
+          g.add(sideBand);
+        }
         for (const tx of [-0.96, 0.96]) {
           for (const tz of [-2.2, -0.58, 2.15]) {
-            const w = makeWheel(tx, tz, 1.08);
+            const w = makeWheel(tx, tz, is6x6 ? 1.18 : 1.08);
             g.add(w);
             wheels.push(w);
           }
         }
-      } else if (isVan) {
+      } else if (isSuvOrVan && vDef) {
         const hull = new THREE.Mesh(vanBodyGeo, mat);
         hull.castShadow = true;
         g.add(hull);
@@ -927,9 +1038,27 @@ export class TrayekEropaEngine {
         const grille = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.34, 0.09), trimMat);
         grille.position.set(0, 0.68, 2.38);
         g.add(grille);
+        if (vDef.kind === 'suv' || vDef.kind === 'offroad_box') {
+          for (const rx of [-0.62, 0.62]) {
+            const rail = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.09, 2.4), trimMat);
+            rail.position.set(rx, 1.92, -0.55);
+            g.add(rail);
+          }
+          if (vDef.kind === 'offroad_box') {
+            const spare = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.2, 12), tireMat);
+            spare.rotation.x = Math.PI / 2;
+            spare.position.set(0, 1.08, -2.42);
+            g.add(spare);
+          }
+        } else if (vDef.kind === 'hatch') {
+          const wing = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.1, 0.34), accentMatV);
+          wing.position.set(0, 1.96, -2.18);
+          g.add(wing);
+        }
+        const suvScale = vDef.kind === 'suv' ? 1.08 : 1.0;
         for (const tx of [-0.92, 0.92]) {
           for (const tz of [-1.42, 1.44]) {
-            const w = makeWheel(tx, tz, 1.0);
+            const w = makeWheel(tx, tz, suvScale);
             g.add(w);
             wheels.push(w);
           }
@@ -940,7 +1069,7 @@ export class TrayekEropaEngine {
         g.add(hull);
         const glass = new THREE.Mesh(sedanGlassGeo, glassMat);
         g.add(glass);
-        const roofCap = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.07, 1.5), mat);
+        const roofCap = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.07, 1.5), isSporty ? accentMatV : mat);
         roofCap.position.set(0, 1.55, -0.22);
         g.add(roofCap);
         const splitter = new THREE.Mesh(new THREE.BoxGeometry(1.72, 0.08, 0.16), trimMat);
@@ -949,6 +1078,22 @@ export class TrayekEropaEngine {
         const grille = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.24, 0.09), trimMat);
         grille.position.set(0, 0.62, 2.19);
         g.add(grille);
+        if (vDef?.kind === 'sports') {
+          const wing = new THREE.Mesh(new THREE.BoxGeometry(1.72, 0.08, 0.34), accentMatV);
+          wing.position.set(0, 1.24, -2.02);
+          g.add(wing);
+        } else if (vDef?.kind === 'muscle') {
+          const stripeH = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.04, 3.85), accentMatV);
+          stripeH.position.set(0, 1.04, 0.15);
+          g.add(stripeH);
+        } else if (vDef?.kind === 'ev_sedan') {
+          const drlBar = new THREE.Mesh(
+            new THREE.BoxGeometry(1.42, 0.045, 0.08),
+            new THREE.MeshBasicMaterial({ color: '#38bdf8' }),
+          );
+          drlBar.position.set(0, 0.82, 2.18);
+          g.add(drlBar);
+        }
         const sideMirrorL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.09, 0.14), mat);
         sideMirrorL.position.set(0.95, 1.08, 0.72);
         const sideMirrorR = sideMirrorL.clone();
@@ -963,15 +1108,15 @@ export class TrayekEropaEngine {
         }
       }
 
-      const hlGeo = new THREE.BoxGeometry(0.42, 0.11, 0.08);
-      const brGeo = new THREE.BoxGeometry(0.46, 0.1, 0.08);
+      const hlGeo = new THREE.BoxGeometry(isMoto ? 0.24 : 0.42, isMoto ? 0.1 : 0.11, 0.08);
+      const brGeo = new THREE.BoxGeometry(isMoto ? 0.22 : 0.46, 0.1, 0.08);
       const headlights: THREE.Mesh[] = [];
       const brakes: THREE.Mesh[] = [];
-      const fz = isNpcBus ? 5.38 : isTruck ? 3.25 : isVan ? 2.41 : 2.19;
-      const bz = isNpcBus ? -5.36 : isTruck ? -3.3 : isVan ? -2.41 : -2.18;
-      const hlY = isNpcBus ? 0.92 : isTruck ? 0.86 : isVan ? 0.86 : 0.78;
-      const brY = isNpcBus ? 1.05 : isTruck ? 0.88 : isVan ? 1.02 : 0.86;
-      for (const sx of isNpcBus ? [-0.92, 0.92] : [-0.66, 0.66]) {
+      const fz = isNpcBus ? 5.38 : isMoto ? 0.82 : isPickup ? 2.6 : isTruck ? 3.25 : isSuvOrVan ? 2.41 : 2.19;
+      const bz = isNpcBus ? -5.36 : isMoto ? -0.82 : isPickup ? -2.58 : isTruck ? -3.3 : isSuvOrVan ? -2.41 : -2.18;
+      const hlY = isNpcBus ? 0.92 : isMoto ? 0.92 : isPickup ? 0.98 : isTruck ? 0.86 : isSuvOrVan ? 0.86 : 0.78;
+      const brY = isNpcBus ? 1.05 : isMoto ? 0.82 : isPickup ? 1.04 : isTruck ? 0.88 : isSuvOrVan ? 1.02 : 0.86;
+      for (const sx of isNpcBus ? [-0.92, 0.92] : isMoto ? [0] : [-0.66, 0.66]) {
         const hl = new THREE.Mesh(hlGeo, new THREE.MeshBasicMaterial({ color: '#fef9c3' }));
         hl.position.set(sx, hlY, fz);
         g.add(hl);
@@ -981,8 +1126,7 @@ export class TrayekEropaEngine {
         g.add(br);
         brakes.push(br);
       }
-      // Sleek rear LED connecting strip on modern sedans, vans & NPC buses
-      if (!isTruck) {
+      if (!isTruck && !isMoto) {
         const tailBar = new THREE.Mesh(
           new THREE.BoxGeometry(isNpcBus ? 1.72 : 1.06, 0.05, 0.06),
           new THREE.MeshBasicMaterial({ color: '#7f1d1d' }),
@@ -992,16 +1136,15 @@ export class TrayekEropaEngine {
         brakes.push(tailBar);
       }
 
-      const blinkerL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.09, 0.09), new THREE.MeshBasicMaterial({ color: '#451a03' }));
-      blinkerL.position.set(isNpcBus ? 1.12 : 0.86, hlY, fz);
+      const blinkerL = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.08, 0.08), new THREE.MeshBasicMaterial({ color: '#451a03' }));
+      blinkerL.position.set(isNpcBus ? 1.12 : isMoto ? 0.24 : 0.86, hlY, fz);
       const blinkerR = blinkerL.clone();
       blinkerR.material = new THREE.MeshBasicMaterial({ color: '#451a03' });
-      blinkerR.position.set(isNpcBus ? -1.12 : -0.86, hlY, fz);
+      blinkerR.position.set(isNpcBus ? -1.12 : isMoto ? -0.24 : -0.86, hlY, fz);
       g.add(blinkerL, blinkerR);
 
-      // Grounded soft radial contact shadow beneath every traffic vehicle
       const shadowQuad = new THREE.Mesh(
-        new THREE.PlaneGeometry(isNpcBus ? 3.55 : isTruck ? 3.2 : 2.8, vLen * 1.15),
+        new THREE.PlaneGeometry(isNpcBus ? 3.55 : isMoto ? 1.25 : isTruck ? 3.2 : 2.8, vLen * 1.15),
         new THREE.MeshBasicMaterial({
           map: this.tex.contactShadow,
           transparent: true,
@@ -1017,10 +1160,11 @@ export class TrayekEropaEngine {
       g.add(shadowQuad);
 
       const dir: 1 | -1 = i % 2 === 0 ? 1 : -1;
-      const baseLane = dir * 3.85;
+      const baseLane = isMoto ? dir * 5.05 : dir * 3.85;
       const initU = ((i + 0.35) / count) % 1;
       const initS = this.world.sampleAt(initU);
-      const wheelRadius = isNpcBus ? 0.5 : 0.36 * (isTruck ? 1.08 : isVan ? 1.0 : 0.96);
+      const wheelRadius = isNpcBus ? 0.5 : 0.36 * (isMoto ? 0.84 : isPickup ? 1.16 : isTruck ? 1.08 : isSuvOrVan ? 1.0 : 0.96);
+      const speedMult = vDef?.speedMult ?? 1.0;
       this.scene.add(g);
       this.cars.push({
         group: g,
@@ -1029,8 +1173,8 @@ export class TrayekEropaEngine {
         baseLane,
         laneOff: baseLane,
         targetLane: baseLane,
-        speed: isNpcBus ? 7.8 : isTruck ? 6.8 : 8.5,
-        maxSpeed: isNpcBus ? 8.6 + (i % 2) * 0.7 : (isTruck ? 7.6 : 9.6) + (i % 3) * 0.9,
+        speed: isNpcBus ? 7.8 : (isTruck ? 6.8 : 8.5) * speedMult,
+        maxSpeed: isNpcBus ? 8.6 + (i % 2) * 0.7 : ((isTruck ? 7.8 : 9.6) + (i % 3) * 0.8) * speedMult,
         length: vLen,
         active: true,
         headlights,
@@ -1052,6 +1196,7 @@ export class TrayekEropaEngine {
         npcAccent: colleague?.accentHex,
         npcStopTimer: 0,
         npcStopCooldown: isNpcBus ? 6 + npcSlot * 4 : 0,
+        npcWaitAtStop: 0,
       });
     }
     this.applyTrafficDensity();
@@ -1149,23 +1294,15 @@ export class TrayekEropaEngine {
   }
 
   private buildWalkers(): void {
-    const colors = [0x3b82f6, 0xef4444, 0x10b981, 0xf59e0b, 0x8b5cf6, 0xe2e8f0, 0xf97316, 0x06b6d4];
-    const skins = [0xe8be9e, 0xc6865e, 0xf3d2b8];
-    const hairs = [0x111827, 0x271c19, 0x3b2f2f, 0x0f172a];
-
     for (let i = 0; i < 32; i++) {
-      const rig = this.makeCharacterRig(
-        colors[i % colors.length],
-        skins[i % skins.length],
-        hairs[i % hairs.length],
-      );
-      this.scene.add(rig.group);
+      const npc = buildCatalogNpc(i, 0, 0);
+      this.scene.add(npc.group);
       this.walkers.push({
-        group: rig.group,
-        legL: rig.legL,
-        legR: rig.legR,
-        armL: rig.armL,
-        armR: rig.armR,
+        group: npc.group,
+        legL: npc.legL,
+        legR: npc.legR,
+        armL: new THREE.Group(),
+        armR: new THREE.Group(),
         u: i / 32,
         dir: i % 3 === 0 ? -1 : 1,
         offset: (i % 2 === 0 ? 1 : -1) * (8.8 + (i % 3) * 0.45),
@@ -2922,30 +3059,59 @@ export class TrayekEropaEngine {
       c.laneOff += THREE.MathUtils.clamp(laneErr * 2.6 * dt, -maxLatStep, maxLatStep);
       c.latVel = (c.laneOff - prevLane) / Math.max(0.001, dt);
 
-      // NPC Colleague Buses briefly stop at bus halts to serve passengers!
+      // NPC Colleague Buses briefly pull right to serve passengers at halts (zero infinite deadlock!)
       let npcStoppedAtHalt = false;
       if (c.isNpcBus) {
         c.npcStopCooldown = Math.max(0, (c.npcStopCooldown ?? 0) - dt);
         if ((c.npcStopTimer ?? 0) > 0) {
           c.npcStopTimer = Math.max(0, (c.npcStopTimer ?? 0) - dt);
+          c.npcWaitAtStop = (c.npcWaitAtStop ?? 0) + dt;
+          c.targetLane = c.dir * 5.1;
           npcStoppedAtHalt = true;
-          bestGap = 0.05;
+          bestGap = Math.min(bestGap, 0.05);
           leaderSpeed = 0;
+          if (c.npcStopTimer <= 0 || c.npcWaitAtStop >= 3.2) {
+            c.npcStopTimer = 0;
+            c.npcWaitAtStop = 0;
+            c.npcStopCooldown = 40;
+            npcStoppedAtHalt = false;
+          }
         } else if (c.npcStopCooldown <= 0 && c.dir === 1) {
+          let nearAnyStop = false;
           for (const poi of this.world.pois) {
             if (poi.kind !== 'stop') continue;
             const dStop = arcAhead(c.u, poi.u, c.dir);
-            if (dStop > 1.5 && dStop < 20) {
-              if (dStop < 5.5 && c.speed < 2.5) {
-                c.npcStopTimer = 3.2;
-                c.npcStopCooldown = 26;
+            if (dStop > 0.5 && dStop < 22) {
+              nearAnyStop = true;
+              c.targetLane = c.dir * 5.1;
+              // Start short dwell timer as soon as bus glides into stop zone (never blocked behind IDM s0!)
+              if (dStop < 11.5 && c.speed < 3.4) {
+                c.npcStopTimer = 2.4;
+                c.npcWaitAtStop = 0;
+                c.npcStopCooldown = 40;
                 npcStoppedAtHalt = true;
+                bestGap = Math.min(bestGap, 0.05);
+                leaderSpeed = 0;
+              } else {
+                // Aim slightly past trigger so IDM decelerates gently into trigger instead of stopping short forever
+                bestGap = Math.min(bestGap, dStop + 2.8);
+                leaderSpeed = 0;
               }
-              bestGap = Math.min(bestGap, Math.max(0.05, dStop - 2.0));
-              leaderSpeed = 0;
               break;
             }
           }
+          // Stuck failsafe: never linger silently at a halt longer than 3.5s
+          if (nearAnyStop && c.speed < 0.6) {
+            c.npcWaitAtStop = (c.npcWaitAtStop ?? 0) + dt;
+            if (c.npcWaitAtStop >= 3.5) {
+              c.npcWaitAtStop = 0;
+              c.npcStopCooldown = 40;
+            }
+          } else {
+            c.npcWaitAtStop = 0;
+          }
+        } else {
+          c.npcWaitAtStop = 0;
         }
       }
 
@@ -3056,7 +3222,7 @@ export class TrayekEropaEngine {
       // HARD solid positional separation between bus & car — skip if separated vertically (Flyover vs lower road!)
       if (this.mode === 'playing' && Math.abs(this.pos.y - roadTopY) < 2.8) {
         const busR = this.bus.spec.width * 0.5;
-        const carR = c.length > 5.5 ? 1.15 : 0.98;
+        const carR = c.length < 2.8 ? 0.56 : c.length > 5.5 ? 1.15 : 0.98;
         const minSep = busR + carR;
         const carOffsets = [-c.length * 0.28, c.length * 0.28];
         const busOffsets = [-this.bus.spec.length * 0.22, this.bus.midOffsetZ, this.bus.frontOffsetZ - 0.9];

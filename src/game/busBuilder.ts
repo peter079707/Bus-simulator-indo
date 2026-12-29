@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { BusModState, BusSpec } from './types';
 import { createLedSignTexture, updateLedSignCanvas } from './textures';
+import { createItashaWrapTexture } from './catalogAssets';
 
 export interface BusWheel {
   pivot: THREE.Group;
@@ -132,12 +133,13 @@ export function buildBusModel(
   const isDouble = spec.type === 'doubledecker';
   const isShd = spec.type === 'shd';
 
+  const theme = spec.visualTheme;
   const paintMat = new THREE.MeshPhysicalMaterial({
     color: mods.liveryHex,
-    roughness: 0.22,
-    metalness: 0.22,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.09,
+    roughness: theme === 'overland' ? 0.72 : theme === 'luxury' ? 0.1 : 0.22,
+    metalness: theme === 'overland' ? 0.18 : theme === 'luxury' || theme === 'jetbus' ? 0.48 : 0.22,
+    clearcoat: theme === 'overland' ? 0.08 : 1.0,
+    clearcoatRoughness: theme === 'luxury' ? 0.04 : 0.09,
   });
   const accentMat = new THREE.MeshPhysicalMaterial({
     color: spec.accentColor,
@@ -236,13 +238,126 @@ export function buildBusModel(
 
   // Sculpted Wheel Arch Flares
   const archGeo = new THREE.TorusGeometry(0.66, 0.09, 10, 18, Math.PI);
-  for (const az of [wb, 0]) {
+  for (const az of theme === 'luxury' ? [wb, 0, -1.35] : [wb, 0]) {
     for (const sx of [-1, 1]) {
       const arch = new THREE.Mesh(archGeo, darkTrimMat);
       arch.rotation.y = Math.PI / 2;
       arch.position.set(sx * (W / 2 + 0.02), 0.56, az);
       extGroup.add(arch);
     }
+  }
+
+  // --- THEME-SPECIFIC EXTERIOR PACKAGES (7 Catalog Bus Themes) ---
+  let itashaTex: THREE.CanvasTexture | undefined;
+  if (theme === 'itasha') {
+    itashaTex = createItashaWrapTexture();
+    const wrapMat = new THREE.MeshPhysicalMaterial({
+      map: itashaTex,
+      roughness: 0.24,
+      metalness: 0.12,
+      clearcoat: 0.85,
+    });
+    for (const sx of [-1, 1]) {
+      const wrapPanel = new THREE.Mesh(new THREE.PlaneGeometry(L - 0.75, lowerH - 0.1), wrapMat);
+      wrapPanel.position.set(sx * (W / 2 + 0.032), lowerBot + lowerH * 0.5, midZ);
+      wrapPanel.rotation.y = sx > 0 ? Math.PI / 2 : -Math.PI / 2;
+      extGroup.add(wrapPanel);
+    }
+  } else if (theme === 'overland') {
+    const matteSteel = new THREE.MeshStandardMaterial({ color: '#18181b', roughness: 0.78, metalness: 0.45 });
+    // Beefy front off-road bullbar
+    const bullBar = new THREE.Mesh(new THREE.BoxGeometry(W * 0.88, 0.18, 0.24), matteSteel);
+    bullBar.position.set(0, 0.92, frontZ + 0.3);
+    extGroup.add(bullBar);
+    for (const sx of [-0.65, 0.65]) {
+      const push = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.88, 0.18), matteSteel);
+      push.position.set(sx, 0.92, frontZ + 0.26);
+      extGroup.add(push);
+    }
+    // Roof expedition rack + amber off-road LED pods
+    const rackBaseY = lowerTop + (isDouble ? 1.06 + 0.42 + 1.08 + 0.06 : 1.14 + 0.18) + 0.28;
+    const rack = new THREE.Mesh(new THREE.BoxGeometry(W - 0.35, 0.14, L * 0.62), matteSteel);
+    rack.position.set(0, rackBaseY, midZ - 0.4);
+    extGroup.add(rack);
+    for (let li = -1.5; li <= 1.5; li += 1) {
+      const pod = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.09, 0.09, 0.12, 10),
+        new THREE.MeshBasicMaterial({ color: '#fef08a' }),
+      );
+      pod.rotation.x = Math.PI / 2;
+      pod.position.set(li * 0.48, rackBaseY + 0.12, frontZ - 0.35);
+      extGroup.add(pod);
+    }
+    // Amber side utility stripe
+    for (const sx of [-1, 1]) {
+      const mark = new THREE.Mesh(
+        new THREE.BoxGeometry(0.06, 0.1, L - 1.1),
+        new THREE.MeshBasicMaterial({ color: '#f59e0b' }),
+      );
+      mark.position.set(sx * (W / 2 + 0.04), 0.72, midZ);
+      extGroup.add(mark);
+    }
+  } else if (theme === 'luxury') {
+    // Sleek lower & upper chrome belt trim strips
+    for (const sy of [0.68, lowerTop - 0.14]) {
+      const lTrim = new THREE.Mesh(new THREE.BoxGeometry(W + 0.07, 0.05, L - 0.7), chromeMat);
+      lTrim.position.set(0, sy, midZ);
+      extGroup.add(lTrim);
+    }
+  } else if (theme === 'vintage') {
+    // Classic vertical chrome front grille bars + split windshield divider
+    const vFrame = new THREE.Mesh(new THREE.BoxGeometry(W * 0.56, 0.72, 0.12), chromeMat);
+    vFrame.position.set(0, 1.0, frontZ + 0.12);
+    extGroup.add(vFrame);
+    for (let gx = -W * 0.22; gx <= W * 0.22; gx += W * 0.088) {
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.64, 0.14), darkTrimMat);
+      bar.position.set(gx, 1.0, frontZ + 0.13);
+      extGroup.add(bar);
+    }
+    const splitBar = new THREE.Mesh(new THREE.BoxGeometry(0.11, isDouble ? 1.1 : 1.15, 0.14), chromeMat);
+    splitBar.position.set(0, lowerTop + 0.55, frontZ + 0.06);
+    extGroup.add(splitBar);
+  } else if (theme === 'electric_min') {
+    // Clean minimalist high-contrast cyan accent line along skirt
+    const evLine = new THREE.Mesh(
+      new THREE.BoxGeometry(W + 0.06, 0.06, L - 0.8),
+      new THREE.MeshBasicMaterial({ color: '#0ea5e9' }),
+    );
+    evLine.position.set(0, 0.66, midZ);
+    extGroup.add(evLine);
+  } else if (theme === 'jetbus') {
+    // Sharp Indonesian Jetbus "Selendang" angled chrome boomerang trims
+    for (const sx of [-1, 1]) {
+      const selendang = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.35, 0.22), chromeMat);
+      selendang.position.set(sx * (W / 2 + 0.04), lowerTop + 0.45, frontZ - 2.35);
+      selendang.rotation.x = -0.38;
+      extGroup.add(selendang);
+      const rearBlade = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.9, 1.65), accentMat);
+      rearBlade.position.set(sx * (W / 2 + 0.04), lowerTop - 0.12, rearZ + 1.5);
+      rearBlade.rotation.x = 0.22;
+      extGroup.add(rearBlade);
+    }
+  } else if (theme === 'cyberpunk') {
+    // Glowing cyan/purple neon underglow + side strips + futuristic turbine pods
+    const neonCyan = new THREE.MeshBasicMaterial({ color: '#22d3ee' });
+    const neonPurple = new THREE.MeshBasicMaterial({ color: '#c084fc' });
+    for (const sx of [-1, 1]) {
+      const under = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.07, L - 1.2), neonCyan);
+      under.position.set(sx * (W / 2 - 0.08), 0.45, midZ);
+      const midNeon = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.09, L - 0.9), neonPurple);
+      midNeon.position.set(sx * (W / 2 + 0.04), lowerTop - 0.18, midZ);
+      extGroup.add(under, midNeon);
+      // Futuristic side turbine pod
+      const pod = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.36, 1.45, 14), glossBlackMat);
+      pod.rotation.x = Math.PI / 2;
+      pod.position.set(sx * (W / 2 + 0.2), 1.35, midZ - 0.5);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.045, 8, 18), neonCyan);
+      ring.position.set(sx * (W / 2 + 0.2), 1.35, midZ + 0.23);
+      extGroup.add(pod, ring);
+    }
+    const rearNeon = new THREE.Mesh(new THREE.BoxGeometry(W * 0.82, 0.08, 0.1), neonCyan);
+    rearNeon.position.set(0, 0.58, rearZ - 0.08);
+    extGroup.add(rearNeon);
   }
 
   // --- 2. PANORAMIC FLUSH TINTED GLASS BAND ---
@@ -738,6 +853,13 @@ export function buildBusModel(
     makeWheel(-W / 2 + 0.04, 0, false, root),
     makeWheel(W / 2 - 0.04, 0, false, root),
   ];
+  if (theme === 'luxury') {
+    // Double-axle rear tag wheels for executive coach look
+    wheels.push(
+      makeWheel(-W / 2 + 0.04, -1.35, false, root),
+      makeWheel(W / 2 - 0.04, -1.35, false, root),
+    );
+  }
 
   // Articulated trailer for MetroFlex G18 (also sculpted!)
   let trailerRoot: THREE.Group | undefined;
@@ -858,6 +980,7 @@ export function buildBusModel(
     },
     dispose() {
       ledSignTex.dispose();
+      itashaTex?.dispose();
     },
   };
 }

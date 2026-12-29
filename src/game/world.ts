@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { LocationKind, RouteData } from './types';
 import type { ProceduralTexturePack } from './textures';
+import { buildCatalogBuilding, buildCatalogNpc, type BuildingMaterials } from './catalogAssets';
 
 export interface RoadSample {
   u: number;
@@ -248,25 +249,24 @@ export function buildWorld(
       }
       usedCrossingPairs.push({ i: bestI, j: bestJ });
 
-      // Skip lifting if already separated vertically by >= 5.6m
+      // Skip lifting only if already separated vertically by >= 6.9m (fits 4.35m double-decker + girder safely!)
       const yDiff = Math.abs(samples[bestI].point.y - samples[bestJ].point.y);
-      if (yDiff >= 5.6) continue;
+      if (yDiff >= 6.9) continue;
 
       // Always lift the span that is already HIGHER so we never hoist a ground road 9.5m over a bridge!
-      // (Exception: if one span is almost flat ground and already high, it simply rises gently ~2-3m extra.)
       const yI = samples[bestI].point.y;
       const yJ = samples[bestJ].point.y;
       const liftIdx = yI >= yJ ? bestI : bestJ;
       const underIdx = liftIdx === bestI ? bestJ : bestI;
-      // 6.35m deck-to-deck gives ~5.45m clear headroom beneath the 0.84m box-girder soffit (safe for double-decker bus)
-      const requiredY = samples[underIdx].point.y + 6.35;
+      // 7.2m deck-to-deck gives ~6.30m clear headroom under box-girder & ~5.86m under portal cap (fits 4.35m double-decker + chase view!)
+      const requiredY = samples[underIdx].point.y + 7.2;
       const deltaY = Math.max(0, requiredY - samples[liftIdx].point.y);
       if (deltaY < 0.8) continue;
 
       flyoverPeaks.push(liftIdx);
-      const flatHalf = 20;
+      const flatHalf = 22;
       // Scale ramp length proportionally to height delta so peak slope stays comfortable (~8-10%)
-      const rampLen = Math.min(92, Math.max(58, Math.ceil(deltaY * 12)));
+      const rampLen = Math.min(108, Math.max(66, Math.ceil(deltaY * 13)));
       const rampHalf = flatHalf + rampLen;
       for (let off = -rampHalf; off <= rampHalf; off++) {
         const k = (liftIdx + off + SAMPLE_COUNT) % SAMPLE_COUNT;
@@ -331,6 +331,38 @@ export function buildWorld(
       if (gap < 56) continue;
       const p = samples[j].point;
       if ((p.x - x) ** 2 + (p.z - z) ** 2 < m2) return false;
+    }
+    return true;
+  };
+  // Helper: verify building center AND all 4 rotated corners clear EVERY road & flyover span (+ extra margin under flyovers)
+  const isFootprintClearOfAllRoads = (
+    cx: number,
+    cz: number,
+    yaw: number,
+    hw: number,
+    hd: number,
+    roadMargin = 12.6,
+    flyoverMargin = 16.5,
+  ): boolean => {
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    const pts: [number, number][] = [
+      [cx, cz],
+      [cx + hw * cosY + hd * sinY, cz - hw * sinY + hd * cosY],
+      [cx - hw * cosY + hd * sinY, cz + hw * sinY + hd * cosY],
+      [cx + hw * cosY - hd * sinY, cz - hw * sinY - hd * cosY],
+      [cx - hw * cosY - hd * sinY, cz + hw * sinY - hd * cosY],
+    ];
+    const r2 = roadMargin * roadMargin;
+    const f2 = flyoverMargin * flyoverMargin;
+    for (let j = 0; j < SAMPLE_COUNT; j += 2) {
+      const p = samples[j].point;
+      const minSq = flyoverMask[j] ? f2 : r2;
+      for (let k = 0; k < pts.length; k++) {
+        const dx = p.x - pts[k][0];
+        const dz = p.z - pts[k][1];
+        if (dx * dx + dz * dz < minSq) return false;
+      }
     }
     return true;
   };
@@ -968,6 +1000,18 @@ export function buildWorld(
   const crossBeam = new THREE.Mesh(new THREE.BoxGeometry(18, 1.8, 2.2), steelMat);
   crossBeam.position.set(0, 28, 0);
   pylonG.add(crossBeam);
+  // Twin octagonal viewing-deck crown pods atop Jembatan Tengku Agung Sultanah Latifah pylons
+  const podGoldMat = new THREE.MeshStandardMaterial({ color: '#eab308', roughness: 0.25, metalness: 0.8 });
+  const podGlassMat = new THREE.MeshStandardMaterial({ color: '#38bdf8', roughness: 0.12, metalness: 0.72 });
+  for (const sx of [-7.9, 7.9]) {
+    const deck = new THREE.Mesh(new THREE.CylinderGeometry(2.1, 1.7, 2.4, 8), steelMat);
+    deck.position.set(sx, 36.2, 0);
+    const glassBand = new THREE.Mesh(new THREE.CylinderGeometry(2.22, 2.22, 1.15, 8), podGlassMat);
+    glassBand.position.set(sx, 36.6, 0);
+    const dome = new THREE.Mesh(new THREE.ConeGeometry(2.35, 3.2, 8), podGoldMat);
+    dome.position.set(sx, 39.0, 0);
+    pylonG.add(deck, glassBand, dome);
+  }
   rootGroup.add(pylonG);
 
   // --- 5. BUILDINGS (RUKO / MELAYU / MODERN OFFICES) & TROPICAL TREES ---
@@ -1008,13 +1052,25 @@ export function buildWorld(
   const plinthMat = new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.86 });
   const parapetMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.7 });
   const acBoxMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.45, metalness: 0.4 });
+  const bldgMats: BuildingMaterials = {
+    facades: facadeMaterials,
+    roofTerracotta,
+    roofGreen,
+    plinth: plinthMat,
+    parapet: parapetMat,
+    glass: new THREE.MeshStandardMaterial({ color: '#0284c7', roughness: 0.14, metalness: 0.72 }),
+    darkSteel: new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.45, metalness: 0.65 }),
+    concrete: new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.82 }),
+    solar: new THREE.MeshStandardMaterial({ color: '#0c4a6e', roughness: 0.2, metalness: 0.85 }),
+    greenery: new THREE.MeshStandardMaterial({ color: '#16a34a', roughness: 0.88 }),
+  };
 
   const palmTransforms: { x: number; y: number; z: number; s: number }[] = [];
   const shadeTransforms: { x: number; y: number; z: number; s: number }[] = [];
 
   for (let i = 0; i < SAMPLE_COUNT; i += 12) {
     const u = i / SAMPLE_COUNT;
-    if (isOnBridge(u)) continue;
+    if (isOnBridge(u) || flyoverMask[i]) continue;
     const s = samples[i];
     const nearPoi = route.pois.some((p) => {
       const d = Math.abs(p.u - u);
@@ -1026,59 +1082,29 @@ export function buildWorld(
       const offsetDist = route.mode === 'akap' ? 24 + (i % 7) : 21 + (i % 6);
       const bx = s.point.x + s.right.x * sideMul * offsetDist;
       const bz = s.point.z + s.right.z * sideMul * offsetDist;
-      // Keep buildings & trees well clear of ALL roads (including underpasses & crossing ramps)
-      if (findClosest(bx, bz).distSq < 380) continue;
 
       const terrainY = getTerrainY(bx, bz);
       const baseY = terrainY;
       const isTree = route.mode === 'akap' ? i % 3 !== 0 : i % 4 === 0;
       if (isTree) {
+        if (!isFootprintClearOfAllRoads(bx, bz, 0, 1.5, 1.5, 14.5, 17.5)) continue;
         const sc = 0.92 + (i % 4) * 0.13;
         if (route.mode === 'akap' || i % 2 === 0) palmTransforms.push({ x: bx, y: baseY - 0.15, z: bz, s: sc });
         else shadeTransforms.push({ x: bx, y: baseY - 0.15, z: bz, s: sc });
         continue;
       }
 
-      const dIdx = (i / 12) % 4;
+      const dIdx = Math.floor(i / 12) + (sideMul > 0 ? 7 : 0);
       const w = 9 + ((i * 7) % 6);
       const d = 8.5 + ((i * 11) % 4);
-      const h = route.mode === 'kota' ? 9.5 + ((i * 13) % 13) : 6.8 + ((i * 7) % 5);
+      const h = route.mode === 'kota' ? 10.5 + ((i * 13) % 14) : 7.2 + ((i * 7) % 5);
+      // Verify ENTIRE building footprint (center + 4 rotated corners) clears every ground road AND flyover!
+      if (!isFootprintClearOfAllRoads(bx, bz, s.yaw, w * 0.5 + 0.8, d * 0.5 + 0.8, 13.0, 17.5)) continue;
 
-      const g = new THREE.Group();
+      const g = buildCatalogBuilding(dIdx, w, h, d, bldgMats);
       // ALWAYS anchor buildings to actual terrainY (never lift 6m into the sky next to a flyover/bridge!)
       g.position.set(bx, baseY, bz);
       g.rotation.y = s.yaw;
-
-      // Deep concrete plinth foundation extending well into terrain so buildings never float on slopes
-      const plinth = new THREE.Mesh(new THREE.BoxGeometry(w + 0.6, 4.8, d + 0.6), plinthMat);
-      plinth.position.y = -1.9;
-      g.add(plinth);
-
-      // Main building body
-      const wall = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), facadeMaterials[dIdx]);
-      wall.position.y = h / 2 + 0.5;
-      wall.castShadow = true;
-      wall.receiveShadow = true;
-      g.add(wall);
-
-      if (dIdx === 2) {
-        // Modern Pekanbaru flat-roof ruko/office with parapet & rooftop AC unit
-        const parapet = new THREE.Mesh(new THREE.BoxGeometry(w + 0.35, 0.75, d + 0.35), parapetMat);
-        parapet.position.y = h + 0.85;
-        g.add(parapet);
-        const acUnit = new THREE.Mesh(new THREE.BoxGeometry(1.8, 1.1, 1.4), acBoxMat);
-        acUnit.position.set(w * 0.18, h + 1.55, -d * 0.12);
-        g.add(acUnit);
-      } else {
-        // Classic terracotta / emerald pitched roof with fascia overhang
-        const roof = new THREE.Mesh(
-          new THREE.ConeGeometry(Math.max(w, d) * 0.77, 4.1, 4),
-          dIdx % 2 === 0 ? roofTerracotta : roofGreen,
-        );
-        roof.position.y = h + 2.5;
-        roof.rotation.y = Math.PI / 4;
-        g.add(roof);
-      }
       rootGroup.add(g);
       registerStream(g, bx, bz, 240);
       colliders.push({ x: bx, z: bz, yaw: s.yaw, hw: w / 2 + 0.25, hd: d / 2 + 0.25, label: 'Bangunan' });
@@ -1196,7 +1222,8 @@ export function buildWorld(
         const hx = hs * (branchW * 0.5 + (isAlley ? 3.2 : 5.4));
         const wx = startX + hx * Math.cos(branchYaw) + hz * Math.sin(branchYaw);
         const wz = startZ - hx * Math.sin(branchYaw) + hz * Math.cos(branchYaw);
-        if (findClosest(wx, wz).distSq < 340) continue;
+        // Check ALL 4 rotated corners so side-street houses NEVER poke into any main road or flyover!
+        if (!isFootprintClearOfAllRoads(wx, wz, branchYaw, hW * 0.5 + 0.8, hD * 0.5 + 0.8, 13.0, 17.5)) continue;
 
         const wMat = houseWalls[(i + Math.round(hz) + (hs > 0 ? 1 : 0)) % houseWalls.length];
         const house = new THREE.Mesh(new THREE.BoxGeometry(hW, hH, hD), wMat);
@@ -1266,10 +1293,15 @@ export function buildWorld(
     build: () => THREE.Group;
   };
 
+  const melayuYellowMat = new THREE.MeshStandardMaterial({ color: '#facc15', roughness: 0.42, metalness: 0.14 });
+  const terracottaBrickMat = new THREE.MeshStandardMaterial({ color: '#9a3412', roughness: 0.9 });
+  const woodDarkMat = new THREE.MeshStandardMaterial({ color: '#451a03', roughness: 0.85 });
+  const creamUmbrellaMat = new THREE.MeshStandardMaterial({ color: '#fefce8', roughness: 0.55 });
+
   const landmarkSpecs: LandmarkSpec[] = [
     {
       name: 'Tugu Zapin',
-      uPref: 0.11,
+      uPref: 0.08,
       color: '#eab308',
       hw: 7.2,
       hd: 7.2,
@@ -1309,8 +1341,54 @@ export function buildWorld(
       },
     },
     {
+      name: 'Istana Siak Sri Indrapura',
+      uPref: 0.21,
+      color: '#eab308',
+      hw: 12.5,
+      hd: 10.5,
+      build: () => {
+        const g = new THREE.Group();
+        const terrace = new THREE.Mesh(new THREE.BoxGeometry(28, 1.2, 23), plazaMat);
+        terrace.position.y = 0.6;
+        g.add(terrace);
+        // Iconic Melayu yellow palace body
+        const hall = new THREE.Mesh(new THREE.BoxGeometry(21, 9.2, 15.5), melayuYellowMat);
+        hall.position.y = 5.6;
+        hall.castShadow = true;
+        g.add(hall);
+        const upper = new THREE.Mesh(new THREE.BoxGeometry(19.5, 4.2, 14), marbleMat);
+        upper.position.y = 12.2;
+        g.add(upper);
+        // Moorish arched veranda pillars
+        for (let px = -8; px <= 8; px += 4) {
+          const col = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.5, 9.2, 10), marbleMat);
+          col.position.set(px, 5.6, 8.2);
+          g.add(col);
+        }
+        // Central Moorish dome + finial
+        const dome = new THREE.Mesh(new THREE.SphereGeometry(4.4, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.62), goldMat);
+        dome.position.y = 14.3;
+        const spire = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.26, 3.6, 8), goldMat);
+        spire.position.y = 20.0;
+        g.add(dome, spire);
+        // 4 Corner turrets with Garuda/eagle gold finials
+        for (const sx of [-10.2, 10.2]) {
+          for (const sz of [-7.4, 7.4]) {
+            const turret = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.65, 13.5, 8), melayuYellowMat);
+            turret.position.set(sx, 7.6, sz);
+            const tDome = new THREE.Mesh(new THREE.ConeGeometry(1.65, 3.2, 8), goldMat);
+            tDome.position.set(sx, 15.8, sz);
+            const eagle = new THREE.Mesh(new THREE.OctahedronGeometry(0.62, 0), goldMat);
+            eagle.position.set(sx, 17.8, sz);
+            g.add(turret, tDome, eagle);
+          }
+        }
+        return g;
+      },
+    },
+    {
       name: 'Kantor Gubernur Riau',
-      uPref: 0.29,
+      uPref: 0.34,
       color: '#10b981',
       hw: 11.5,
       hd: 15.5,
@@ -1328,13 +1406,11 @@ export function buildWorld(
         const windowBand = new THREE.Mesh(new THREE.BoxGeometry(19.3, 6.2, 24.5), officeGlassMat);
         windowBand.position.y = 6.8;
         g.add(windowBand);
-        // Portico pillars facing the main road (+X/-X side)
         for (const pz of [-9, -5.5, -2, 2, 5.5, 9]) {
           const col = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.55, 11.5, 10), marbleMat);
           col.position.set(10.8, 6.0, pz);
           g.add(col);
         }
-        // Grand emerald-and-gold Riau Malay roof with Selembayung crossed crest tips
         const roof = new THREE.Mesh(new THREE.ConeGeometry(18.5, 7.2, 4), emeraldMat);
         roof.position.y = 15.2;
         roof.rotation.y = Math.PI / 4;
@@ -1355,44 +1431,57 @@ export function buildWorld(
     },
     {
       name: 'Masjid Agung An-Nur',
-      uPref: 0.49,
+      uPref: 0.47,
       color: '#059669',
       hw: 13.5,
       hd: 15.5,
       build: () => {
         const g = new THREE.Group();
-        const plaza = new THREE.Mesh(new THREE.BoxGeometry(31, 0.5, 35), plazaMat);
+        const plaza = new THREE.Mesh(new THREE.BoxGeometry(31, 0.5, 38), plazaMat);
         plaza.position.y = 0.25;
         plaza.receiveShadow = true;
         g.add(plaza);
+        // Front Taj-Mahal-inspired reflection pool
+        const reflectPool = new THREE.Mesh(new THREE.BoxGeometry(10.5, 0.28, 11.5), fountainWaterMat);
+        reflectPool.position.set(0, 0.52, 13.2);
+        g.add(reflectPool);
+        // 4 Giant Nabawi hydraulic plaza umbrellas
+        for (const ux of [-8.8, 8.8]) {
+          for (const uz of [11.2, 15.8]) {
+            const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.24, 6.2, 8), marbleMat);
+            pole.position.set(ux, 3.4, uz);
+            const canopy = new THREE.Mesh(new THREE.ConeGeometry(3.2, 1.4, 4), creamUmbrellaMat);
+            canopy.position.set(ux, 6.7, uz);
+            canopy.rotation.y = Math.PI / 4;
+            g.add(pole, canopy);
+          }
+        }
         const body = new THREE.Mesh(new THREE.BoxGeometry(22, 10.5, 22), marbleMat);
-        body.position.y = 5.5;
+        body.position.set(0, 5.5, -2.5);
         body.castShadow = true;
         g.add(body);
         const trimBand = new THREE.Mesh(new THREE.BoxGeometry(22.4, 1.1, 22.4), goldMat);
-        trimBand.position.y = 10.6;
+        trimBand.position.set(0, 10.6, -2.5);
         g.add(trimBand);
-        // Central grand emerald dome + gold crescent finial
         const mainDome = new THREE.Mesh(new THREE.SphereGeometry(6.8, 20, 14, 0, Math.PI * 2, 0, Math.PI * 0.62), mosqueDomeMat);
-        mainDome.position.y = 10.8;
+        mainDome.position.set(0, 10.8, -2.5);
         mainDome.castShadow = true;
         g.add(mainDome);
         const spire = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.26, 4.2, 8), goldMat);
-        spire.position.y = 18.8;
+        spire.position.set(0, 18.8, -2.5);
         g.add(spire);
-        // 4 smaller corner domes + 4 soaring minarets
         for (const sx of [-1, 1]) {
           for (const sz of [-1, 1]) {
             const sd = new THREE.Mesh(new THREE.SphereGeometry(2.6, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.6), mosqueDomeMat);
-            sd.position.set(sx * 7.2, 10.8, sz * 7.2);
+            sd.position.set(sx * 7.2, 10.8, sz * 7.2 - 2.5);
             g.add(sd);
             const min = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 1.25, 26, 10), marbleMat);
-            min.position.set(sx * 12.2, 13.0, sz * 12.2);
+            min.position.set(sx * 12.2, 13.0, sz * 12.2 - 2.5);
             min.castShadow = true;
             const bal = new THREE.Mesh(new THREE.CylinderGeometry(1.5, 1.25, 0.9, 10), goldMat);
-            bal.position.set(sx * 12.2, 22.5, sz * 12.2);
+            bal.position.set(sx * 12.2, 22.5, sz * 12.2 - 2.5);
             const cap = new THREE.Mesh(new THREE.ConeGeometry(1.05, 4.2, 10), mosqueDomeMat);
-            cap.position.set(sx * 12.2, 28.0, sz * 12.2);
+            cap.position.set(sx * 12.2, 28.0, sz * 12.2 - 2.5);
             g.add(min, bal, cap);
           }
         }
@@ -1400,8 +1489,43 @@ export function buildWorld(
       },
     },
     {
+      name: 'Candi Muara Takus',
+      uPref: 0.6,
+      color: '#b45309',
+      hw: 11.5,
+      hd: 11.5,
+      build: () => {
+        const g = new THREE.Group();
+        const baseYard = new THREE.Mesh(new THREE.BoxGeometry(25, 0.8, 25), plazaMat);
+        baseYard.position.y = 0.4;
+        g.add(baseYard);
+        // Stepped red-brick sandstone base terraces
+        const t1 = new THREE.Mesh(new THREE.BoxGeometry(16.5, 2.8, 16.5), terracottaBrickMat);
+        t1.position.y = 2.0;
+        const t2 = new THREE.Mesh(new THREE.BoxGeometry(12.2, 2.4, 12.2), terracottaBrickMat);
+        t2.position.y = 4.6;
+        const t3 = new THREE.Mesh(new THREE.BoxGeometry(8.4, 2.0, 8.4), terracottaBrickMat);
+        t3.position.y = 6.8;
+        // Iconic tall cylindrical Mahligai stupa
+        const lotus = new THREE.Mesh(new THREE.CylinderGeometry(3.8, 4.2, 1.6, 16), terracottaBrickMat);
+        lotus.position.y = 8.6;
+        const tower = new THREE.Mesh(new THREE.CylinderGeometry(2.1, 3.0, 11.2, 16), terracottaBrickMat);
+        tower.position.y = 14.8;
+        tower.castShadow = true;
+        const cap = new THREE.Mesh(new THREE.SphereGeometry(2.3, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.65), terracottaBrickMat);
+        cap.position.y = 20.2;
+        const finial = new THREE.Mesh(new THREE.ConeGeometry(0.65, 2.8, 10), goldMat);
+        finial.position.y = 23.0;
+        // Entrance staircase
+        const stair = new THREE.Mesh(new THREE.BoxGeometry(3.6, 4.2, 5.2), terracottaBrickMat);
+        stair.position.set(0, 2.4, 9.2);
+        g.add(t1, t2, t3, lotus, tower, cap, finial, stair);
+        return g;
+      },
+    },
+    {
       name: 'Pustaka Soeman HS',
-      uPref: 0.69,
+      uPref: 0.72,
       color: '#f59e0b',
       hw: 10.5,
       hd: 12.5,
@@ -1415,7 +1539,6 @@ export function buildWorld(
         core.position.y = 8.0;
         core.castShadow = true;
         g.add(core);
-        // Dramatic sweeping open-book wings inspired by Malay rehal
         for (const side of [-1, 1]) {
           const wing = new THREE.Mesh(new THREE.BoxGeometry(11.5, 1.2, 21.5), marbleMat);
           wing.position.set(side * 5.8, 16.5, 0);
@@ -1426,7 +1549,6 @@ export function buildWorld(
           trim.rotation.z = side * 0.42;
           g.add(wing, trim);
         }
-        // Vertical golden facade ribs
         for (let rz = -7; rz <= 7; rz += 3.5) {
           const rib = new THREE.Mesh(new THREE.BoxGeometry(12.2, 13.6, 0.35), goldMat);
           rib.position.set(0, 8.0, rz);
@@ -1436,8 +1558,55 @@ export function buildWorld(
       },
     },
     {
+      name: 'Balai Adat Melayu Riau',
+      uPref: 0.84,
+      color: '#d97706',
+      hw: 11.0,
+      hd: 13.5,
+      build: () => {
+        const g = new THREE.Group();
+        const yard = new THREE.Mesh(new THREE.BoxGeometry(24, 0.45, 29), plazaMat);
+        yard.position.y = 0.22;
+        g.add(yard);
+        // Traditional Selaso Jatuh Kembar stilt pillars
+        for (let sx = -7; sx <= 7; sx += 3.5) {
+          for (let sz = -9; sz <= 9; sz += 4.5) {
+            const stilt = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.34, 3.8, 8), woodDarkMat);
+            stilt.position.set(sx, 2.0, sz);
+            g.add(stilt);
+          }
+        }
+        // Main elevated carved timber hall
+        const floor = new THREE.Mesh(new THREE.BoxGeometry(17.5, 0.8, 22), woodDarkMat);
+        floor.position.y = 3.9;
+        const body = new THREE.Mesh(new THREE.BoxGeometry(15.5, 6.2, 19.5), melayuYellowMat);
+        body.position.y = 7.4;
+        body.castShadow = true;
+        const goldBand = new THREE.Mesh(new THREE.BoxGeometry(15.9, 0.65, 19.9), goldMat);
+        goldBand.position.y = 4.6;
+        // Front porch grand staircase
+        const stairs = new THREE.Mesh(new THREE.BoxGeometry(5.6, 3.8, 4.4), woodDarkMat);
+        stairs.position.set(0, 1.9, 12.2);
+        // Layered emerald Malay pitched roof + crossed Selembayung ornaments
+        const roof = new THREE.Mesh(new THREE.ConeGeometry(14.5, 6.8, 4), emeraldMat);
+        roof.position.y = 13.8;
+        roof.rotation.y = Math.PI / 4;
+        roof.scale.set(0.88, 1, 1.15);
+        g.add(floor, body, goldBand, stairs, roof);
+        for (const sz of [-9.4, 9.4]) {
+          const s1 = new THREE.Mesh(new THREE.BoxGeometry(0.32, 3.8, 0.32), goldMat);
+          s1.position.set(0, 17.5, sz);
+          s1.rotation.z = 0.48;
+          const s2 = s1.clone();
+          s2.rotation.z = -0.48;
+          g.add(s1, s2);
+        }
+        return g;
+      },
+    },
+    {
       name: 'Menara Dang Merdu',
-      uPref: 0.85,
+      uPref: 0.93,
       color: '#0ea5e9',
       hw: 9.5,
       hd: 9.5,
@@ -1456,7 +1625,6 @@ export function buildWorld(
           band.position.y = fy;
           g.add(band);
         }
-        // Sloped golden crown inspired by Selembayung
         const crown = new THREE.Mesh(new THREE.BoxGeometry(12.8, 4.6, 12.8), goldMat);
         crown.position.y = 48.2;
         crown.rotation.z = 0.22;
@@ -1485,13 +1653,15 @@ export function buildWorld(
       const offsetDist = 36 + (attempt % 3) * 7;
       const lx = s.point.x + s.right.x * sideMul * offsetDist;
       const lz = s.point.z + s.right.z * sideMul * offsetDist;
-      if (findClosest(lx, lz).distSq < 680) continue;
+      const lmYaw = s.yaw + (sideMul > 0 ? Math.PI : 0);
+      if (flyoverMask[Math.floor(uTry * SAMPLE_COUNT) % SAMPLE_COUNT]) continue;
+      if (!isFootprintClearOfAllRoads(lx, lz, lmYaw, spec.hw + 1.5, spec.hd + 1.5, 14.0, 19.0)) continue;
       const tooCloseOther = landmarks.some((m) => (m.x - lx) ** 2 + (m.z - lz) ** 2 < 2500);
       if (tooCloseOther) continue;
 
       const obj = spec.build();
-      obj.position.set(lx, Math.max(getTerrainY(lx, lz) - 0.1, s.point.y - 0.45), lz);
-      obj.rotation.y = s.yaw + (sideMul > 0 ? Math.PI : 0);
+      obj.position.set(lx, getTerrainY(lx, lz) - 0.12, lz);
+      obj.rotation.y = lmYaw;
       rootGroup.add(obj);
       registerStream(obj, lx, lz, 420);
       colliders.push({ x: lx, z: lz, yaw: obj.rotation.y, hw: spec.hw, hd: spec.hd, label: spec.name });
@@ -1648,44 +1818,8 @@ export function buildWorld(
   }
 
   // --- 8. POIs: POOL DEPO, HALTE/TERMINAL, RUMAH MAKAN, SPBU + BENGKEL ---
-  const personColors = [0xd94848, 0x2563eb, 0x16a34a, 0xeab308, 0x7c3aed, 0x0ea5e9];
-  const skinColors = [0xe8be9e, 0xc6865e, 0xf3d2b8];
-
-  const makePerson = (idx: number, homeX: number, homeZ: number): StopPerson => {
-    const g = new THREE.Group();
-    const color = personColors[idx % personColors.length];
-    const skin = skinColors[idx % skinColors.length];
-    const pantMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.85 });
-    const shoeMat = new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.7 });
-    const shirtMat = new THREE.MeshStandardMaterial({ color, roughness: 0.72 });
-    const skinMat = new THREE.MeshStandardMaterial({ color: skin, roughness: 0.65 });
-    const hairMat = new THREE.MeshStandardMaterial({ color: '#18181b', roughness: 0.78 });
-
-    const legGeo = new THREE.CapsuleGeometry(0.085, 0.48, 4, 8);
-    const makeLeg = (sx: number) => {
-      const lg = new THREE.Group();
-      lg.position.set(sx, 0.74, 0);
-      const ll = new THREE.Mesh(legGeo, pantMat);
-      ll.position.y = -0.34;
-      const sh = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.08, 0.24), shoeMat);
-      sh.position.set(0, -0.68, 0.04);
-      lg.add(ll, sh);
-      return lg;
-    };
-    const legL = makeLeg(-0.11);
-    const legR = makeLeg(0.11);
-
-    const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.185, 0.34, 5, 10), shirtMat);
-    torso.scale.set(1.15, 1, 0.72);
-    torso.position.y = 1.07;
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.175, 12, 10), skinMat);
-    head.position.y = 1.6;
-    const hair = new THREE.Mesh(new THREE.SphereGeometry(0.184, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.56), hairMat);
-    hair.position.set(0, 1.615, -0.015);
-    g.add(legL, legR, torso, head, hair);
-    g.position.set(homeX, 0.14, homeZ);
-    return { group: g, legL, legR, color, skin };
-  };
+  const makePerson = (idx: number, homeX: number, homeZ: number): StopPerson =>
+    buildCatalogNpc(idx, homeX, homeZ);
 
   const glassMat = new THREE.MeshPhysicalMaterial({
     color: '#bae6fd',
