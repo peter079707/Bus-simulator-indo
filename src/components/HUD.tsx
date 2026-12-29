@@ -108,14 +108,127 @@ type HudLayoutPreset = 'kokpit' | 'minimal' | 'bawah';
 
 interface HudLayoutPrefs {
   preset: HudLayoutPreset;
+  autoScale: boolean;
   dashScale: number;
   pedalScale: number;
   opacity: number;
 }
 
-const HUD_PREFS_KEY = 'trayek_riau_hud_layout_v1';
+interface DeviceHudProfile {
+  label: string;
+  dashScale: number;
+  pedalScale: number;
+  miniMapPx: number;
+  isCoarse: boolean;
+  isShortScreen: boolean;
+}
+
+function detectDeviceHudProfile(): DeviceHudProfile {
+  if (typeof window === 'undefined') {
+    return {
+      label: 'Desktop',
+      dashScale: 0.96,
+      pedalScale: 0.98,
+      miniMapPx: 126,
+      isCoarse: false,
+      isShortScreen: false,
+    };
+  }
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const coarse =
+    window.matchMedia('(pointer: coarse)').matches ||
+    navigator.maxTouchPoints > 0 ||
+    w < 960;
+  const isPortrait = h >= w;
+  const isShortScreen = h < 520;
+  const isPhoneLandscape = !isPortrait && (h < 500 || (coarse && w < 960 && h < 560));
+
+  if (isPhoneLandscape) {
+    const tight = h < 395 || w < 680;
+    return {
+      label: tight ? 'HP Landscape Kecil' : 'HP Landscape',
+      dashScale: tight ? 0.72 : 0.78,
+      pedalScale: tight ? 0.78 : 0.84,
+      miniMapPx: 92,
+      isCoarse: coarse,
+      isShortScreen: true,
+    };
+  }
+  if (coarse && isPortrait) {
+    if (w < 400) {
+      return {
+        label: 'HP Portrait Kecil',
+        dashScale: 0.74,
+        pedalScale: 0.78,
+        miniMapPx: 92,
+        isCoarse: true,
+        isShortScreen: h < 560,
+      };
+    }
+    if (w < 640) {
+      return {
+        label: 'HP Portrait',
+        dashScale: 0.8,
+        pedalScale: 0.84,
+        miniMapPx: 100,
+        isCoarse: true,
+        isShortScreen: h < 560,
+      };
+    }
+    return {
+      label: 'Tablet Portrait',
+      dashScale: 0.92,
+      pedalScale: 0.96,
+      miniMapPx: 118,
+      isCoarse: true,
+      isShortScreen: false,
+    };
+  }
+  if (coarse) {
+    return {
+      label: w < 1080 ? 'Tablet Kecil' : 'Tablet Landscape',
+      dashScale: w < 1080 ? 0.88 : 0.96,
+      pedalScale: w < 1080 ? 0.92 : 1.0,
+      miniMapPx: w < 1080 ? 112 : 126,
+      isCoarse: true,
+      isShortScreen,
+    };
+  }
+  if (w < 1280) {
+    return {
+      label: 'Laptop Kecil',
+      dashScale: 0.88,
+      pedalScale: 0.9,
+      miniMapPx: 116,
+      isCoarse: false,
+      isShortScreen: h < 560,
+    };
+  }
+  if (w >= 1600 && h >= 860) {
+    return {
+      label: 'Monitor Lebar',
+      dashScale: 1.04,
+      pedalScale: 1.04,
+      miniMapPx: 140,
+      isCoarse: false,
+      isShortScreen: false,
+    };
+  }
+  return {
+    label: 'Desktop / Laptop',
+    dashScale: 0.96,
+    pedalScale: 0.98,
+    miniMapPx: 126,
+    isCoarse: false,
+    isShortScreen,
+  };
+}
+
+const HUD_PREFS_KEY = 'trayek_riau_hud_layout_v2';
 const DEFAULT_HUD_PREFS: HudLayoutPrefs = {
   preset: 'kokpit',
+  autoScale: true,
   dashScale: 0.94,
   pedalScale: 1.0,
   opacity: 0.96,
@@ -130,6 +243,7 @@ function loadHudPrefs(): HudLayoutPrefs {
       p.preset === 'kokpit' || p.preset === 'minimal' || p.preset === 'bawah' ? p.preset : 'kokpit';
     return {
       preset,
+      autoScale: typeof p.autoScale === 'boolean' ? p.autoScale : true,
       dashScale: typeof p.dashScale === 'number' ? Math.max(0.72, Math.min(1.25, p.dashScale)) : DEFAULT_HUD_PREFS.dashScale,
       pedalScale: typeof p.pedalScale === 'number' ? Math.max(0.75, Math.min(1.25, p.pedalScale)) : DEFAULT_HUD_PREFS.pedalScale,
       opacity: typeof p.opacity === 'number' ? Math.max(0.62, Math.min(1, p.opacity)) : DEFAULT_HUD_PREFS.opacity,
@@ -263,22 +377,18 @@ export function HUD({
     brake: new Set<number>(),
   });
 
-  const [isCoarse, setIsCoarse] = useState(() =>
-    typeof window !== 'undefined'
-      ? window.matchMedia('(pointer: coarse)').matches ||
-        navigator.maxTouchPoints > 0 ||
-        window.innerWidth < 960
-      : false,
-  );
-  const [isShortScreen, setIsShortScreen] = useState(() =>
-    typeof window !== 'undefined' ? window.innerHeight < 520 : false,
-  );
+  const [deviceProfile, setDeviceProfile] = useState<DeviceHudProfile>(() => detectDeviceHudProfile());
+  const isCoarse = deviceProfile.isCoarse;
+  const isShortScreen = deviceProfile.isShortScreen;
   const [touchOverride, setTouchOverride] = useState<'auto' | 'on' | 'off'>('auto');
   const [hudPrefs, setHudPrefs] = useState<HudLayoutPrefs>(() => loadHudPrefs());
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [dockOpen, setDockOpen] = useState(() => loadHudPrefs().preset !== 'minimal');
   const [wheelDeg, setWheelDeg] = useState(0);
   const [draggingWheel, setDraggingWheel] = useState(false);
+
+  const effectiveDashScale = hudPrefs.autoScale ? deviceProfile.dashScale : hudPrefs.dashScale;
+  const effectivePedalScale = hudPrefs.autoScale ? deviceProfile.pedalScale : hudPrefs.pedalScale;
 
   const updateHudPrefs = (patch: Partial<HudLayoutPrefs>) => {
     setHudPrefs((cur) => {
@@ -301,12 +411,7 @@ export function HUD({
 
   useEffect(() => {
     const check = () => {
-      const coarse =
-        window.matchMedia('(pointer: coarse)').matches ||
-        navigator.maxTouchPoints > 0 ||
-        window.innerWidth < 960;
-      setIsCoarse(coarse);
-      setIsShortScreen(window.innerHeight < 520);
+      setDeviceProfile(detectDeviceHudProfile());
     };
     check();
     window.addEventListener('resize', check);
@@ -1071,33 +1176,67 @@ export function HUD({
                   </button>
                 ))}
               </div>
+              <div className="flex items-center justify-between rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px]">
+                <span className="text-slate-300">
+                  Layar: <strong className="text-white">{deviceProfile.label}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateHudPrefs({
+                      autoScale: !hudPrefs.autoScale,
+                      dashScale: deviceProfile.dashScale,
+                      pedalScale: deviceProfile.pedalScale,
+                    })
+                  }
+                  className={`cursor-pointer rounded border px-1.5 py-0.5 font-mono-num text-[9px] font-bold transition-colors ${
+                    hudPrefs.autoScale
+                      ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200'
+                      : 'border-white/15 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+                  }`}
+                >
+                  {hudPrefs.autoScale ? 'AUTO ON' : 'MANUAL'}
+                </button>
+              </div>
               <label className="flex flex-col gap-1 text-[10px] text-slate-300">
                 <div className="flex justify-between font-mono-num">
                   <span>Ukuran Panel & Saklar</span>
-                  <span className="text-sky-300">{Math.round(hudPrefs.dashScale * 100)}%</span>
+                  <span className="text-sky-300">{Math.round(effectiveDashScale * 100)}%</span>
                 </div>
                 <input
                   type="range"
                   min={0.72}
                   max={1.25}
                   step={0.02}
-                  value={hudPrefs.dashScale}
-                  onChange={(e) => updateHudPrefs({ dashScale: Number(e.target.value) })}
+                  value={effectiveDashScale}
+                  onChange={(e) =>
+                    updateHudPrefs({
+                      autoScale: false,
+                      dashScale: Number(e.target.value),
+                      pedalScale: effectivePedalScale,
+                    })
+                  }
                   className="accent-sky-400"
                 />
               </label>
               <label className="flex flex-col gap-1 text-[10px] text-slate-300">
                 <div className="flex justify-between font-mono-num">
                   <span>Ukuran Pedal & Setir</span>
-                  <span className="text-emerald-300">{Math.round(hudPrefs.pedalScale * 100)}%</span>
+                  <span className="text-emerald-300">{Math.round(effectivePedalScale * 100)}%</span>
                 </div>
                 <input
                   type="range"
                   min={0.75}
                   max={1.25}
                   step={0.02}
-                  value={hudPrefs.pedalScale}
-                  onChange={(e) => updateHudPrefs({ pedalScale: Number(e.target.value) })}
+                  value={effectivePedalScale}
+                  onChange={(e) =>
+                    updateHudPrefs({
+                      autoScale: false,
+                      dashScale: effectiveDashScale,
+                      pedalScale: Number(e.target.value),
+                    })
+                  }
                   className="accent-emerald-400"
                 />
               </label>
@@ -1128,7 +1267,13 @@ export function HUD({
               style={{ opacity: hudPrefs.opacity }}
               className="pointer-events-auto hidden cursor-pointer overflow-hidden rounded-xl border border-white/15 bg-[#0b1118]/92 text-left shadow-2xl transition-colors hover:border-amber-400/60 sm:block"
             >
-            <canvas ref={mapRef} width={156} height={156} className="block h-[126px] w-[126px]" />
+            <canvas
+              ref={mapRef}
+              width={156}
+              height={156}
+              className="block"
+              style={{ width: deviceProfile.miniMapPx, height: deviceProfile.miniMapPx }}
+            />
             <div className="flex items-center justify-between border-t border-white/10 px-2 py-0.5 text-[9px] text-slate-300">
               <span className="flex items-center gap-1">
                 <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
@@ -1164,7 +1309,7 @@ export function HUD({
             className="pointer-events-auto flex max-h-full min-h-0 flex-col items-start gap-1"
             style={{
               opacity: hudPrefs.opacity,
-              transform: `scale(${hudPrefs.dashScale})`,
+              transform: `scale(${effectiveDashScale})`,
               transformOrigin: 'left top',
             }}
           >
@@ -1204,7 +1349,7 @@ export function HUD({
             className="pointer-events-auto flex max-h-full min-h-0 flex-col items-end gap-1.5 overflow-y-auto"
             style={{
               opacity: hudPrefs.opacity,
-              transform: `scale(${hudPrefs.dashScale})`,
+              transform: `scale(${effectiveDashScale})`,
               transformOrigin: 'right top',
             }}
           >
@@ -1329,7 +1474,7 @@ export function HUD({
               className="pointer-events-auto flex flex-col items-start gap-1.5"
               style={{
                 opacity: hudPrefs.opacity,
-                transform: `scale(${hudPrefs.pedalScale})`,
+                transform: `scale(${effectivePedalScale})`,
                 transformOrigin: 'left bottom',
               }}
             >
@@ -1454,7 +1599,7 @@ export function HUD({
               className="pointer-events-auto flex flex-col items-end gap-1.5"
               style={{
                 opacity: hudPrefs.opacity,
-                transform: `scale(${hudPrefs.pedalScale})`,
+                transform: `scale(${effectivePedalScale})`,
                 transformOrigin: 'right bottom',
               }}
             >
@@ -1555,7 +1700,7 @@ export function HUD({
               className="pointer-events-auto hidden sm:block"
               style={{
                 opacity: hudPrefs.opacity,
-                transform: `scale(${hudPrefs.dashScale})`,
+                transform: `scale(${effectiveDashScale})`,
                 transformOrigin: 'left bottom',
               }}
             >
@@ -1573,7 +1718,7 @@ export function HUD({
               className="pointer-events-auto"
               style={{
                 opacity: hudPrefs.opacity,
-                transform: `scale(${hudPrefs.pedalScale})`,
+                transform: `scale(${effectivePedalScale})`,
                 transformOrigin: 'right bottom',
               }}
             >
@@ -1594,7 +1739,7 @@ export function HUD({
             className="pointer-events-auto hidden sm:block"
             style={{
               opacity: hudPrefs.opacity,
-              transform: `scale(${hudPrefs.dashScale})`,
+              transform: `scale(${effectiveDashScale})`,
               transformOrigin: 'left bottom',
             }}
           >
@@ -1615,7 +1760,7 @@ export function HUD({
             className="pointer-events-auto flex max-w-[78vw] flex-col items-end gap-1.5"
             style={{
               opacity: hudPrefs.opacity,
-              transform: `scale(${hudPrefs.dashScale})`,
+              transform: `scale(${effectiveDashScale})`,
               transformOrigin: 'right bottom',
             }}
           >
