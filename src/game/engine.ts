@@ -489,7 +489,7 @@ export class TrayekEropaEngine {
     if (this.disposed || this.activeRouteId !== live.id) return;
     if (live.source === 'osrm-live') {
       // Preserve player's normalized road progress so switching to live OSRM never teleports mid-drive
-      const prevClosest = this.world.findClosest(this.pos.x, this.pos.z);
+      const prevClosest = this.world.findClosest(this.pos.x, this.pos.z, this.pos.y);
       const keepProgress = this.mode === 'playing' && this.save.totalKm > 0.05;
       const savedU = prevClosest.sample.u;
       const savedLat = THREE.MathUtils.clamp(prevClosest.lateral, -6.5, 6.5);
@@ -552,7 +552,7 @@ export class TrayekEropaEngine {
   private clearTrafficNearBus(safeDistM = 48): void {
     if (!this.world || this.cars.length === 0) return;
     const L = Math.max(100, this.world.roadLength);
-    const busC = this.world.findClosest(this.pos.x, this.pos.z);
+    const busC = this.world.findClosest(this.pos.x, this.pos.z, this.pos.y);
     let pushFwdIdx = 0;
     let pushBwdIdx = 0;
     for (const c of this.cars) {
@@ -1733,7 +1733,7 @@ export class TrayekEropaEngine {
     const fz = Math.cos(this.heading);
     const mx = this.pos.x + fx * this.bus.midOffsetZ;
     const mz = this.pos.z + fz * this.bus.midOffsetZ;
-    const closest = this.world.findClosest(this.pos.x, this.pos.z);
+    const closest = this.world.findClosest(this.pos.x, this.pos.z, this.pos.y);
     const playerU = closest.sample.u;
     const playerGeo = getGeoAtU(this.world.route, playerU);
     const currentStreet = getStreetNameAtU(this.world.route, playerU);
@@ -2165,7 +2165,7 @@ export class TrayekEropaEngine {
   }
 
   public resetBusOnRoad(): void {
-    const { sample } = this.world.findClosest(this.pos.x, this.pos.z);
+    const { sample } = this.world.findClosest(this.pos.x, this.pos.z, this.pos.y);
     this.pos.copy(sample.point).addScaledVector(sample.right, 4.0);
     this.pos.y = sample.point.y + ROAD_DECK_Y;
     this.heading = sample.yaw;
@@ -2506,8 +2506,8 @@ export class TrayekEropaEngine {
     const rearDist = Math.max(2.0, this.bus.spec.trailerLength - 1.8);
     const tax = hx - Math.sin(this.trailerHeading) * rearDist;
     const taz = hz - Math.cos(this.trailerHeading) * rearDist;
-    const hitchG = this.world.findClosest(hx, hz);
-    const axleG = this.world.findClosest(tax, taz);
+    const hitchG = this.world.findClosest(hx, hz, this.pos.y);
+    const axleG = this.world.findClosest(tax, taz, this.pos.y);
     const hitchY = hitchG.distSq <= 115 ? hitchG.sample.point.y + ROAD_DECK_Y : this.world.getTerrainY(hx, hz) + 0.03;
     const axleY = axleG.distSq <= 115 ? axleG.sample.point.y + ROAD_DECK_Y : this.world.getTerrainY(tax, taz) + 0.03;
     const trailerPitch = -Math.atan2(hitchY - axleY, rearDist);
@@ -2624,9 +2624,12 @@ export class TrayekEropaEngine {
       }
     }
 
-    // 2. Solid bridge parapet rails (prevent driving off Jembatan Siak III / Kampar)
-    if (this.world.isOnBridge(closest.sample.u)) {
-      const railLimit = 9.25 - busHalfW * 0.45;
+    // 2. Solid bridge & flyover concrete jersey parapet rails (ETS2 viaduct containment — never fall through!)
+    const onBridgeWall = this.world.isOnBridge(closest.sample.u);
+    const onFlyoverWall = this.world.isOnFlyover(closest.sample.u);
+    if (onBridgeWall || onFlyoverWall) {
+      const wallInner = onFlyoverWall ? 8.75 : 10.6;
+      const railLimit = wallInner - busHalfW * 0.85;
       if (Math.abs(closest.lateral) > railLimit) {
         const sign = Math.sign(closest.lateral);
         const push = Math.abs(closest.lateral) - railLimit;
@@ -2634,11 +2637,11 @@ export class TrayekEropaEngine {
         this.pos.z -= closest.sample.right.z * sign * push;
         if (Math.abs(this.speed) > maxImpact) {
           maxImpact = Math.abs(this.speed) * 0.7;
-          hitLabel = 'Pembatas Jembatan';
+          hitLabel = onFlyoverWall ? 'Pembatas Flyover' : 'Pembatas Jembatan';
           hitX = this.pos.x + closest.sample.right.x * sign * busHalfW;
           hitZ = this.pos.z + closest.sample.right.z * sign * busHalfW;
         }
-        this.speed *= 0.86;
+        this.speed *= 0.88;
       }
     }
 
@@ -2741,7 +2744,7 @@ export class TrayekEropaEngine {
     // Sample full bus footprint in spline coordinates (rear, mid, front + trailer if articulated!)
     const busSampleOffsets = [-this.bus.spec.length * 0.35, this.bus.midOffsetZ, this.bus.frontOffsetZ - 0.35];
     const busPts: { u: number; lat: number }[] = busSampleOffsets.map((off) => {
-      const hit = this.world.findClosest(this.pos.x + fx * off, this.pos.z + fz * off);
+      const hit = this.world.findClosest(this.pos.x + fx * off, this.pos.z + fz * off, this.pos.y);
       return { u: hit.sample.u, lat: hit.lateral };
     });
     if (this.bus.trailerRoot && this.bus.spec.trailerLength) {
@@ -2750,12 +2753,14 @@ export class TrayekEropaEngine {
       const thit = this.world.findClosest(
         this.trailerPos.x - Math.sin(th) * tTail,
         this.trailerPos.z - Math.cos(th) * tTail,
+        this.pos.y,
       );
       busPts.push({ u: thit.sample.u, lat: thit.lateral });
     }
     const busClosest = this.world.findClosest(
       this.pos.x + fx * this.bus.midOffsetZ,
       this.pos.z + fz * this.bus.midOffsetZ,
+      this.pos.y,
     );
     const busAlignedDir = fx * busClosest.sample.tangent.x + fz * busClosest.sample.tangent.z >= 0 ? 1 : -1;
     const busHalfW = this.bus.spec.width * 0.5;
@@ -3257,15 +3262,22 @@ export class TrayekEropaEngine {
       // Exact 4-corner road/terrain sampling with smooth curb ramp (zero teleport cliffs!)
       const sampleSurfaceY = (x: number, z: number, hit: ReturnType<BuiltWorld['findClosest']>) => {
         const latAbs = Math.abs(hit.lateral);
+        const onFly = this.world.isOnFlyover(hit.sample.u);
+        const onBr = this.world.isOnBridge(hit.sample.u);
+        // On elevated flyovers & bridges, stay solidly anchored to the viaduct deck (never drop onto terrain below!)
+        if (onFly) {
+          return latAbs <= 7.78 ? hit.sample.point.y + ROAD_DECK_Y : hit.sample.point.y + ROAD_DECK_Y + 0.06;
+        }
         if (latAbs <= 7.72) return hit.sample.point.y + ROAD_DECK_Y;
+        if (onBr) return hit.sample.point.y + SIDEWALK_Y;
         if (latAbs <= 8.18) {
           const t = (latAbs - 7.72) / (8.18 - 7.72);
           const sm = t * t * (3 - 2 * t);
           return hit.sample.point.y + ROAD_DECK_Y + (SIDEWALK_Y - ROAD_DECK_Y) * sm;
         }
         if (latAbs <= 11.45) return hit.sample.point.y + SIDEWALK_Y;
-        if (latAbs <= 16.2) {
-          const t = (latAbs - 11.45) / (16.2 - 11.45);
+        if (latAbs <= 17.6) {
+          const t = (latAbs - 11.45) / (17.6 - 11.45);
           const sm = t * t * (3 - 2 * t);
           const roadEdge = hit.sample.point.y + SIDEWALK_Y;
           const groundY = this.world.getTerrainY(x, z) + 0.02;
@@ -3961,7 +3973,7 @@ export class TrayekEropaEngine {
     this.bus.rightBlinkers.forEach((m) => (m.material as THREE.MeshBasicMaterial).color.set(rightOn ? '#f59e0b' : '#451a03'));
 
     this.syncTrailerTransform(dt);
-    const closestNav = this.world.findClosest(this.pos.x, this.pos.z);
+    const closestNav = this.world.findClosest(this.pos.x, this.pos.z, this.pos.y);
     this.updateNavChevrons(closestNav.sample.u, dt);
     this.streamAccum += dt;
     if (this.streamAccum >= 0.18) {
@@ -4339,7 +4351,7 @@ export class TrayekEropaEngine {
     const mx = this.pos.x + fx * this.bus.midOffsetZ;
     const mz = this.pos.z + fz * this.bus.midOffsetZ;
 
-    const closest = this.world.findClosest(this.pos.x, this.pos.z);
+    const closest = this.world.findClosest(this.pos.x, this.pos.z, this.pos.y);
     const poi = this.world.pois[this.nextPoiIdx];
     const poiDist = Math.hypot(mx - poi.stopPos.x, mz - poi.stopPos.z);
     let bearing = Math.atan2(poi.stopPos.x - mx, poi.stopPos.z - mz) - this.heading;

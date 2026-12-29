@@ -306,7 +306,7 @@ export function buildWorld(
     return flyoverMask[idx] === 1;
   };
 
-  // Detect ANY remaining same-grade road overlap so curbs/sidewalks/guardrails NEVER slice asphalt!
+  // Detect ANY remaining same-grade road overlap so curbs/sidewalks/guardrails/grass slopes NEVER slice asphalt!
   const suppressSide = new Uint8Array(SAMPLE_COUNT);
   for (let i = 0; i < SAMPLE_COUNT; i++) {
     if (flyoverMask[i]) continue;
@@ -317,7 +317,7 @@ export function buildWorld(
       const pj = samples[j].point;
       if (Math.abs(pi.y - pj.y) >= 4.4) continue;
       const d2 = (pi.x - pj.x) ** 2 + (pi.z - pj.z) ** 2;
-      if (d2 < 23.5 * 23.5) {
+      if (d2 < 25.5 * 25.5) {
         suppressSide[i] = 1;
         break;
       }
@@ -395,8 +395,8 @@ export function buildWorld(
       const p = samples[i].point;
       let score = (p.x - x) ** 2 + (p.z - z) ** 2;
       if (preferY !== undefined) {
-        const dy = Math.max(0, Math.abs(p.y - preferY) - 2.1);
-        score += dy * dy * 18;
+        const dy = Math.max(0, Math.abs(p.y - preferY) - 1.4);
+        score += dy * dy * 28;
       }
       if (score < bestScore) {
         bestScore = score;
@@ -408,8 +408,8 @@ export function buildWorld(
       const p = samples[i].point;
       let score = (p.x - x) ** 2 + (p.z - z) ** 2;
       if (preferY !== undefined) {
-        const dy = Math.max(0, Math.abs(p.y - preferY) - 2.1);
-        score += dy * dy * 18;
+        const dy = Math.max(0, Math.abs(p.y - preferY) - 1.4);
+        score += dy * dy * 28;
       }
       if (score < bestScore) {
         bestScore = score;
@@ -591,10 +591,39 @@ export function buildWorld(
   const groundGeo = new THREE.PlaneGeometry(1800, 1800, 168, 168);
   groundGeo.rotateX(-Math.PI / 2);
   const gPos = groundGeo.attributes.position as THREE.BufferAttribute;
+  // Precompute ground-level road bounding box for fast ETS2 road-cut clamping
+  let rMinX = Infinity, rMaxX = -Infinity, rMinZ = Infinity, rMaxZ = -Infinity;
+  for (let i = 0; i < SAMPLE_COUNT; i += 2) {
+    if (flyoverMask[i]) continue;
+    const p = samples[i].point;
+    if (p.x < rMinX) rMinX = p.x;
+    if (p.x > rMaxX) rMaxX = p.x;
+    if (p.z < rMinZ) rMinZ = p.z;
+    if (p.z > rMaxZ) rMaxZ = p.z;
+  }
+  rMinX -= 24; rMaxX += 24; rMinZ -= 24; rMaxZ += 24;
+
+  const cutRadSq = 19.5 * 19.5;
   for (let i = 0; i < gPos.count; i++) {
     const vx = gPos.getX(i);
     const vz = gPos.getZ(i);
-    gPos.setY(i, getTerrainY(vx, vz));
+    let vy = getTerrainY(vx, vz);
+    // ETS2 Road-Cut Guarantee: clamp EVERY terrain vertex within 19.5m of ANY ground-level road strictly below asphalt
+    if (vx >= rMinX && vx <= rMaxX && vz >= rMinZ && vz <= rMaxZ) {
+      let minAllowed = vy;
+      for (let j = 0; j < SAMPLE_COUNT; j += 2) {
+        if (flyoverMask[j]) continue;
+        const p = samples[j].point;
+        const dx = p.x - vx;
+        const dz = p.z - vz;
+        if (dx * dx + dz * dz < cutRadSq) {
+          const capY = p.y - 0.85;
+          if (capY < minAllowed) minAllowed = capY;
+        }
+      }
+      vy = minAllowed;
+    }
+    gPos.setY(i, vy);
   }
   groundGeo.computeVertexNormals();
   const ground = new THREE.Mesh(groundGeo, terrainMat);
@@ -719,11 +748,14 @@ export function buildWorld(
 
   // Suppress grass embankments on BOTH overlapping grade crossings AND elevated Flyover spans!
   const noVergeMask = new Uint8Array(SAMPLE_COUNT);
+  const notFlyoverMask = new Uint8Array(SAMPLE_COUNT);
   for (let i = 0; i < SAMPLE_COUNT; i++) {
     noVergeMask[i] = suppressSide[i] || flyoverMask[i] ? 1 : 0;
+    notFlyoverMask[i] = flyoverMask[i] ? 0 : 1;
   }
-  buildRibbon(-16.2, -11.4, -1.65, 0.02, vergeMaterial, sidewalkUvV, true, noVergeMask);
-  buildRibbon(11.4, 16.2, 0.02, -1.65, vergeMaterial, sidewalkUvV, true, noVergeMask);
+  // ETS2 deep sealed grass embankment skirt prevents any hillside seam or gap beside road edges
+  buildRibbon(-17.8, -11.4, -3.2, 0.02, vergeMaterial, sidewalkUvV, true, noVergeMask);
+  buildRibbon(11.4, 17.8, 0.02, -3.2, vergeMaterial, sidewalkUvV, true, noVergeMask);
 
   // Sidewalks (skipped on BOTH grade-level crossings AND elevated Flyover decks so nothing floats outside parapets)
   buildRibbon(-11.4, -8.1, SIDEWALK_Y, SIDEWALK_Y, sidewalkMaterial, sidewalkUvV, true, noVergeMask);
@@ -734,6 +766,11 @@ export function buildWorld(
   buildRibbon(-7.8, -7.75, SIDEWALK_Y + 0.03, ROAD_DECK_Y - 0.01, curbMaterial, curbUvV, true, noVergeMask);
   buildRibbon(7.75, 7.8, ROAD_DECK_Y - 0.01, SIDEWALK_Y + 0.03, curbMaterial, curbUvV, true, noVergeMask);
   buildRibbon(7.8, 8.16, SIDEWALK_Y + 0.03, SIDEWALK_Y + 0.03, curbMaterial, curbUvV, true, noVergeMask);
+
+  // Flush concrete shoulder strips on Flyover decks sealing the gap between asphalt (±7.8m) and jersey parapets (±9.05m)
+  const flyoverShoulderMat = new THREE.MeshStandardMaterial({ color: '#a8a29e', roughness: 0.82 });
+  buildRibbon(-8.85, -7.78, ROAD_DECK_Y + 0.06, ROAD_DECK_Y + 0.06, flyoverShoulderMat, sidewalkUvV, true, notFlyoverMask);
+  buildRibbon(7.78, 8.85, ROAD_DECK_Y + 0.06, ROAD_DECK_Y + 0.06, flyoverShoulderMat, sidewalkUvV, true, notFlyoverMask);
 
   // Crisp main asphalt road deck (single source of truth = ROAD_DECK_Y)
   buildRibbon(-7.8, 7.8, ROAD_DECK_Y, ROAD_DECK_Y, roadMaterial, roadUvV);
@@ -989,7 +1026,8 @@ export function buildWorld(
       const offsetDist = route.mode === 'akap' ? 24 + (i % 7) : 21 + (i % 6);
       const bx = s.point.x + s.right.x * sideMul * offsetDist;
       const bz = s.point.z + s.right.z * sideMul * offsetDist;
-      if (findClosest(bx, bz).distSq < 280) continue;
+      // Keep buildings & trees well clear of ALL roads (including underpasses & crossing ramps)
+      if (findClosest(bx, bz).distSq < 380) continue;
 
       const terrainY = getTerrainY(bx, bz);
       const baseY = terrainY;
@@ -1007,12 +1045,13 @@ export function buildWorld(
       const h = route.mode === 'kota' ? 9.5 + ((i * 13) % 13) : 6.8 + ((i * 7) % 5);
 
       const g = new THREE.Group();
-      g.position.set(bx, Math.max(baseY, s.point.y - 0.35), bz);
+      // ALWAYS anchor buildings to actual terrainY (never lift 6m into the sky next to a flyover/bridge!)
+      g.position.set(bx, baseY, bz);
       g.rotation.y = s.yaw;
 
-      // Deep concrete plinth foundation extending into terrain so buildings never float
-      const plinth = new THREE.Mesh(new THREE.BoxGeometry(w + 0.6, 3.2, d + 0.6), plinthMat);
-      plinth.position.y = -0.8;
+      // Deep concrete plinth foundation extending well into terrain so buildings never float on slopes
+      const plinth = new THREE.Mesh(new THREE.BoxGeometry(w + 0.6, 4.8, d + 0.6), plinthMat);
+      plinth.position.y = -1.9;
       g.add(plinth);
 
       // Main building body
@@ -1092,8 +1131,14 @@ export function buildWorld(
     const endX = startX + outX * (branchLen + 8);
     const endZ = startZ + outZ * (branchLen + 8);
 
-    // Ensure side street / gang never slices through another curve of the main loop
-    if (findClosest(midX, midZ).distSq < 290 || findClosest(endX, endZ).distSq < 360) continue;
+    // Ensure side street / gang never slices through another curve OR juts off a high embankment
+    if (
+      findClosest(midX, midZ).distSq < 460 ||
+      findClosest(endX, endZ).distSq < 520 ||
+      Math.abs(s.point.y - getTerrainY(midX, midZ)) > 2.2
+    ) {
+      continue;
+    }
 
     const branchYaw = Math.atan2(outX, outZ);
     const baseY = Math.max(-0.26, s.point.y);
@@ -1581,10 +1626,14 @@ export function buildWorld(
   const sharedHeadGeo = new THREE.BoxGeometry(1.05, 0.22, 0.42);
 
   for (let i = 8; i < SAMPLE_COUNT; i += 28) {
+    if (suppressSide[i]) continue;
     const s = samples[i];
     const sideMul = i % 56 === 8 ? -1 : 1;
+    const onFly = flyoverMask[i] === 1;
     const lampG = new THREE.Group();
-    lampG.position.copy(s.point).addScaledVector(s.right, sideMul * 9.8);
+    // Mount lamps cleanly atop jersey parapet (±9.05m) on flyovers instead of floating in empty air!
+    lampG.position.copy(s.point).addScaledVector(s.right, sideMul * (onFly ? 9.05 : 9.8));
+    if (onFly) lampG.position.y += 1.05;
     lampG.rotation.y = s.yaw;
     const pole = new THREE.Mesh(sharedPoleGeo, poleMat);
     pole.position.y = 3.2;
@@ -1822,7 +1871,17 @@ export function buildWorld(
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2,
   });
-  const lightUs = route.mode === 'kota' ? [0.19, 0.42, 0.72] : [0.19, 0.62];
+  const rawLightUs = route.mode === 'kota' ? [0.19, 0.42, 0.72] : [0.19, 0.62];
+  // Nudge traffic lights & zebra crossings cleanly off bridges, flyovers, and overlapping crossings
+  const lightUs = rawLightUs.map((baseU) => {
+    for (let step = 0; step < 30; step++) {
+      const candidate = (baseU + (step % 2 === 0 ? step * 0.008 : -step * 0.008) + 1) % 1;
+      const idxC = Math.floor(candidate * SAMPLE_COUNT) % SAMPLE_COUNT;
+      if (isOnBridge(candidate) || flyoverMask[idxC] || suppressSide[idxC]) continue;
+      return candidate;
+    }
+    return baseU;
+  });
   const lights: TrafficLightNode[] = lightUs.map((u) => {
     const s = sampleAt(u);
     const g = new THREE.Group();
