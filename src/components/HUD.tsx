@@ -3,27 +3,31 @@ import {
   ArrowLeft,
   ArrowRight,
   BedDouble,
-  Camera,
+  Briefcase,
+  Bus,
   Car,
   ChevronDown,
   ChevronUp,
+  Clock,
   Cloud,
   CloudFog,
   CloudLightning,
   CloudRain,
-  Disc,
-  DoorClosed,
   DoorOpen,
   Fan,
+  Flame,
   Fuel,
-  Lightbulb,
+  Gamepad2,
+  Home,
   Map,
   MapPin,
+  MessageCircle,
   Navigation,
   Pause,
   Power,
-  RotateCcw,
+  SlidersHorizontal,
   Smartphone,
+  Star,
   Sun,
   TriangleAlert,
   Tv,
@@ -31,8 +35,8 @@ import {
   UtensilsCrossed,
   Volume2,
   VolumeX,
+  Wallet,
   Warehouse,
-  Wind,
   Wrench,
 } from 'lucide-react';
 import {
@@ -84,6 +88,11 @@ interface HUDProps {
   onToggleMute: () => void;
   onOpenMap: () => void;
   onOpenGarage: () => void;
+  onOpenRoom: () => void;
+  onOpenMiniGame: () => void;
+  onOpenMissions: () => void;
+  onOpenCeklokIn: () => void;
+  onOpenCeklokOut: () => void;
   onOpenPause: () => void;
   onResetRoad: () => void;
   onToggleStarter: () => void;
@@ -93,6 +102,41 @@ interface HUDProps {
   onWheelSteer: (val: number) => void;
   onToggleSteerMode: () => void;
   onTouchControl: (c: 'left' | 'right' | 'gas' | 'brake', active: boolean) => void;
+}
+
+type HudLayoutPreset = 'kokpit' | 'minimal' | 'bawah';
+
+interface HudLayoutPrefs {
+  preset: HudLayoutPreset;
+  dashScale: number;
+  pedalScale: number;
+  opacity: number;
+}
+
+const HUD_PREFS_KEY = 'trayek_riau_hud_layout_v1';
+const DEFAULT_HUD_PREFS: HudLayoutPrefs = {
+  preset: 'kokpit',
+  dashScale: 0.94,
+  pedalScale: 1.0,
+  opacity: 0.96,
+};
+
+function loadHudPrefs(): HudLayoutPrefs {
+  try {
+    const raw = localStorage.getItem(HUD_PREFS_KEY);
+    if (!raw) return DEFAULT_HUD_PREFS;
+    const p = JSON.parse(raw) as Partial<HudLayoutPrefs>;
+    const preset: HudLayoutPreset =
+      p.preset === 'kokpit' || p.preset === 'minimal' || p.preset === 'bawah' ? p.preset : 'kokpit';
+    return {
+      preset,
+      dashScale: typeof p.dashScale === 'number' ? Math.max(0.72, Math.min(1.25, p.dashScale)) : DEFAULT_HUD_PREFS.dashScale,
+      pedalScale: typeof p.pedalScale === 'number' ? Math.max(0.75, Math.min(1.25, p.pedalScale)) : DEFAULT_HUD_PREFS.pedalScale,
+      opacity: typeof p.opacity === 'number' ? Math.max(0.62, Math.min(1, p.opacity)) : DEFAULT_HUD_PREFS.opacity,
+    };
+  } catch {
+    return DEFAULT_HUD_PREFS;
+  }
 }
 
 function formatClock(hour: number): string {
@@ -189,6 +233,11 @@ export function HUD({
   onToggleMute,
   onOpenMap,
   onOpenGarage,
+  onOpenRoom,
+  onOpenMiniGame,
+  onOpenMissions,
+  onOpenCeklokIn,
+  onOpenCeklokOut,
   onOpenPause,
   onResetRoad,
   onToggleStarter,
@@ -225,9 +274,25 @@ export function HUD({
     typeof window !== 'undefined' ? window.innerHeight < 520 : false,
   );
   const [touchOverride, setTouchOverride] = useState<'auto' | 'on' | 'off'>('auto');
-  const [dockOpen, setDockOpen] = useState(true);
+  const [hudPrefs, setHudPrefs] = useState<HudLayoutPrefs>(() => loadHudPrefs());
+  const [layoutOpen, setLayoutOpen] = useState(false);
+  const [dockOpen, setDockOpen] = useState(() => loadHudPrefs().preset !== 'minimal');
   const [wheelDeg, setWheelDeg] = useState(0);
   const [draggingWheel, setDraggingWheel] = useState(false);
+
+  const updateHudPrefs = (patch: Partial<HudLayoutPrefs>) => {
+    setHudPrefs((cur) => {
+      const next = { ...cur, ...patch };
+      try {
+        localStorage.setItem(HUD_PREFS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      if (patch.preset === 'minimal') setDockOpen(false);
+      else if (patch.preset === 'kokpit' || patch.preset === 'bawah') setDockOpen(true);
+      return next;
+    });
+  };
 
   useEffect(() => {
     onMiniMapRef(mapRef.current);
@@ -562,6 +627,75 @@ export function HUD({
               </>
             )}
           </div>
+
+          {/* Shift / Piket & NPC Colleague Status Chip */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={
+                hud.shiftStage === 'commute'
+                  ? onOpenCeklokIn
+                  : hud.shiftStage === 'done'
+                  ? onOpenCeklokOut
+                  : onOpenMap
+              }
+              className={`pointer-events-auto inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold shadow-lg transition-colors ${
+                hud.shiftStage === 'done'
+                  ? 'border-emerald-400/70 bg-emerald-950/92 text-emerald-200 hover:bg-emerald-900/90'
+                  : hud.shiftStage === 'commute'
+                  ? 'border-amber-400/70 bg-amber-950/92 text-amber-200 hover:bg-amber-900/90'
+                  : 'border-white/12 bg-[#0b1118]/88 text-slate-200 hover:border-amber-400/45'
+              }`}
+            >
+              {hud.shiftStage === 'commute' ? (
+                <Clock size={12} className="text-amber-300" />
+              ) : hud.shiftStage === 'done' ? (
+                <Wallet size={12} className="text-emerald-300" />
+              ) : (
+                <Briefcase size={12} className="text-amber-300" />
+              )}
+              <span className="font-mono-num">Hari {hud.shiftDay}</span>
+              <span aria-hidden="true" className="text-white/25">·</span>
+              <span>
+                {hud.shiftStage === 'commute'
+                  ? 'Menuju Pool (Ceklok In)'
+                  : hud.shiftStage === 'done'
+                  ? 'Selesai! Ceklok Out'
+                  : `Piket ${hud.piketStopsDone}/${hud.piketStopsGoal}`}
+              </span>
+              <span aria-hidden="true" className="text-white/25">·</span>
+              <span className="inline-flex items-center gap-1 font-mono-num text-sky-300">
+                <Bus size={11} />
+                {hud.npcBusCount} NPC
+              </span>
+            </button>
+
+            {hud.nearbyNpcName && (
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-sky-400/45 bg-[#0b1118]/92 px-2.5 py-1 text-[11px] font-semibold text-sky-200 shadow-lg">
+                <Bus size={12} className="text-sky-300" />
+                <span>Rekan: {hud.nearbyNpcName}</span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={onOpenMissions}
+              title="Buka HP Misi & Rating PO"
+              className={`pointer-events-auto inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-1 font-mono-num text-[11px] font-bold shadow-lg transition-colors ${
+                hud.claimableMissions > 0
+                  ? 'border-emerald-400/75 bg-emerald-950/92 text-emerald-200 hover:bg-emerald-900/90'
+                  : 'border-white/12 bg-[#0b1118]/88 text-amber-300 hover:border-amber-400/50'
+              }`}
+            >
+              <Star size={11} className="fill-amber-400 text-amber-400" />
+              <span>{hud.poRating.toFixed(1)}</span>
+              {hud.claimableMissions > 0 && (
+                <span className="ml-0.5 rounded-full bg-emerald-400 px-1.5 text-[9px] font-black text-slate-950">
+                  +{hud.claimableMissions}
+                </span>
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Center: Google Maps Turn-by-Turn Navigation Banner + Contextual Alerts */}
@@ -728,6 +862,38 @@ export function HUD({
             </div>
           )}
 
+          {/* Ceklok In Prompt when commuting to Kantor Pool */}
+          {hud.shiftStage === 'commute' && (
+            <button
+              type="button"
+              onClick={onOpenCeklokIn}
+              className={`pointer-events-auto flex cursor-pointer items-center gap-2 rounded-xl border px-4 py-2 text-xs font-bold shadow-2xl transition-colors ${
+                hud.atPool
+                  ? 'border-amber-300 bg-amber-500 text-slate-950 hover:bg-amber-400'
+                  : 'border-amber-400/65 bg-[#0b1118]/94 text-amber-200 hover:bg-amber-500/20'
+              }`}
+            >
+              <Clock size={15} />
+              <span>
+                {hud.atPool
+                  ? 'Di Kantor Pool · Ketuk Ceklok In!'
+                  : `Menuju Kantor Pool (${hud.poiDistance} m) · Ceklok In`}
+              </span>
+            </button>
+          )}
+
+          {/* Ceklok Out & Salary Prompt when shift quota is reached */}
+          {hud.shiftStage === 'done' && (
+            <button
+              type="button"
+              onClick={onOpenCeklokOut}
+              className="pointer-events-auto flex cursor-pointer items-center gap-2 rounded-xl border border-emerald-300 bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 shadow-2xl transition-colors hover:bg-emerald-400"
+            >
+              <Wallet size={15} />
+              <span>Target Piket Selesai · Ceklok Out &amp; Ambil Gaji</span>
+            </button>
+          )}
+
           {/* Pool Depo Quick Garage Button */}
           {hud.atPool && (
             <div className="pointer-events-auto flex items-center gap-2 rounded-xl border border-sky-400/50 bg-[#0b1118]/94 px-3 py-2 shadow-2xl">
@@ -737,7 +903,7 @@ export function HUD({
                 onClick={onOpenGarage}
                 className="cursor-pointer rounded-lg border border-sky-400/40 bg-sky-500/25 px-2.5 py-1 text-xs font-semibold text-sky-100 hover:bg-sky-500/40"
               >
-                Buka Garasi & Modif
+                Buka Garasi &amp; Modif
               </button>
             </div>
           )}
@@ -796,6 +962,47 @@ export function HUD({
               <span className="hidden sm:inline">Peta</span>
             </button>
             <button
+              onClick={onOpenRoom}
+              title="Kamar Sopir / Mes PO (Istirahat & Kustomisasi)"
+              className={`cursor-pointer rounded-lg p-1.5 transition-colors hover:bg-white/10 ${
+                hud.driverStress >= 68 ? 'bg-rose-500/20 text-rose-300' : 'text-amber-300'
+              }`}
+            >
+              <Home size={15} />
+            </button>
+            <button
+              onClick={onOpenMissions}
+              title="HP Misi & Pesan Masuk (Misi Harian + Cerita)"
+              className={`relative cursor-pointer rounded-lg p-1.5 transition-colors hover:bg-white/10 ${
+                hud.claimableMissions > 0 ? 'bg-emerald-500/20 text-emerald-300' : 'text-emerald-300'
+              }`}
+            >
+              <MessageCircle size={15} />
+              {hud.claimableMissions > 0 && (
+                <span className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-emerald-400 px-0.5 font-mono-num text-[8px] font-black text-slate-950">
+                  {hud.claimableMissions}
+                </span>
+              )}
+            </button>
+            <button
+              onClick={onOpenMiniGame}
+              title="Mini-Game Sopir (Kembalian & Cek Angin)"
+              className="cursor-pointer rounded-lg p-1.5 text-violet-300 hover:bg-white/10"
+            >
+              <Gamepad2 size={15} />
+            </button>
+            <button
+              onClick={() => setLayoutOpen((o) => !o)}
+              title="Atur Tata Letak & Ukuran Dashboard"
+              className={`cursor-pointer rounded-lg p-1.5 transition-colors ${
+                layoutOpen
+                  ? 'bg-sky-500/25 text-sky-300'
+                  : 'text-slate-200 hover:bg-white/10'
+              }`}
+            >
+              <SlidersHorizontal size={15} />
+            </button>
+            <button
               onClick={onOpenGarage}
               title="Garasi & Modifikasi (G)"
               className="cursor-pointer rounded-lg p-1.5 text-slate-200 hover:bg-white/10"
@@ -829,16 +1036,100 @@ export function HUD({
             </button>
           </div>
 
+          {/* Dashboard Layout & Size Popover (No backdrop-blur over WebGL) */}
+          {layoutOpen && (
+            <div className="pointer-events-auto flex w-[238px] flex-col gap-2.5 rounded-xl border border-sky-400/35 bg-[#0b1118]/96 p-3 shadow-2xl">
+              <div className="flex items-center justify-between text-xs font-bold text-white">
+                <span>Tata Letak & Ukuran</span>
+                <button
+                  type="button"
+                  onClick={() => updateHudPrefs(DEFAULT_HUD_PREFS)}
+                  className="cursor-pointer text-[10px] font-medium text-sky-300 hover:underline"
+                >
+                  Reset
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { id: 'kokpit', label: 'Kokpit' },
+                    { id: 'minimal', label: 'Minimal' },
+                    { id: 'bawah', label: 'Bawah' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => updateHudPrefs({ preset: opt.id })}
+                    className={`cursor-pointer rounded-lg border py-1.5 text-[10px] font-bold transition-colors ${
+                      hudPrefs.preset === opt.id
+                        ? 'border-sky-400 bg-sky-500/25 text-sky-200'
+                        : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <label className="flex flex-col gap-1 text-[10px] text-slate-300">
+                <div className="flex justify-between font-mono-num">
+                  <span>Ukuran Panel & Saklar</span>
+                  <span className="text-sky-300">{Math.round(hudPrefs.dashScale * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.72}
+                  max={1.25}
+                  step={0.02}
+                  value={hudPrefs.dashScale}
+                  onChange={(e) => updateHudPrefs({ dashScale: Number(e.target.value) })}
+                  className="accent-sky-400"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[10px] text-slate-300">
+                <div className="flex justify-between font-mono-num">
+                  <span>Ukuran Pedal & Setir</span>
+                  <span className="text-emerald-300">{Math.round(hudPrefs.pedalScale * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.75}
+                  max={1.25}
+                  step={0.02}
+                  value={hudPrefs.pedalScale}
+                  onChange={(e) => updateHudPrefs({ pedalScale: Number(e.target.value) })}
+                  className="accent-emerald-400"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[10px] text-slate-300">
+                <div className="flex justify-between font-mono-num">
+                  <span>Transparansi Panel</span>
+                  <span className="text-amber-300">{Math.round(hudPrefs.opacity * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.62}
+                  max={1}
+                  step={0.02}
+                  value={hudPrefs.opacity}
+                  onChange={(e) => updateHudPrefs({ opacity: Number(e.target.value) })}
+                  className="accent-amber-400"
+                />
+              </label>
+            </div>
+          )}
+
           {/* Clickable Radar Mini-Map Canvas + Legend */}
           {!isShortScreen && (
             <button
               type="button"
               onClick={onOpenMap}
               title="Ketuk untuk buka Peta GPS & pilih tujuan"
+              style={{ opacity: hudPrefs.opacity }}
               className="pointer-events-auto hidden cursor-pointer overflow-hidden rounded-xl border border-white/15 bg-[#0b1118]/92 text-left shadow-2xl transition-colors hover:border-amber-400/60 sm:block"
             >
-            <canvas ref={mapRef} width={156} height={156} className="block h-[142px] w-[142px]" />
-            <div className="flex items-center justify-between border-t border-white/10 px-2 py-1 text-[9px] text-slate-300">
+            <canvas ref={mapRef} width={156} height={156} className="block h-[126px] w-[126px]" />
+            <div className="flex items-center justify-between border-t border-white/10 px-2 py-0.5 text-[9px] text-slate-300">
               <span className="flex items-center gap-1">
                 <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
                 Pool
@@ -856,7 +1147,7 @@ export function HUD({
                 SPBU
               </span>
             </div>
-            <div className="flex items-center justify-between border-t border-white/10 px-2.5 py-1 text-[10px] font-mono-num text-slate-300">
+            <div className="flex items-center justify-between border-t border-white/10 px-2 py-0.5 text-[9px] font-mono-num text-slate-300">
               <span>{hud.elevationM}m</span>
               <span className="text-sky-300">Buka Peta</span>
             </div>
@@ -865,8 +1156,151 @@ export function HUD({
         </div>
       </div>
 
-      {/* BOTTOM ROW: Steering Touch / Wheel Controls + Speedometer + Collapsible Console Dock */}
-      <div className="flex flex-col gap-2">
+      {/* VARIED SIDE FLANKS (Kokpit & Minimal presets): top-anchored & z-20 so Saklar NEVER gets covered by steering wheel! */}
+      {hudPrefs.preset !== 'bawah' && (
+        <div className="pointer-events-none relative z-20 flex min-h-0 flex-1 items-start justify-between gap-2 overflow-visible py-1.5">
+          {/* LEFT FLANK: Top-aligned Saklar menu (compact horizontal grid on touch/short screens to clear steering wheel completely) */}
+          <div
+            className="pointer-events-auto flex max-h-full min-h-0 flex-col items-start gap-1"
+            style={{
+              opacity: hudPrefs.opacity,
+              transform: `scale(${hudPrefs.dashScale})`,
+              transformOrigin: 'left top',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setDockOpen((o) => !o)}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-white/15 bg-[#0b1118]/94 px-2.5 py-1 text-[10px] font-bold text-slate-100 shadow-lg hover:border-amber-400/50 hover:text-white"
+            >
+              {dockOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+              <span>{dockOpen ? 'Tutup Saklar' : 'Saklar'}</span>
+            </button>
+            {dockOpen && (
+              <div className="hud-scroll max-h-full overflow-y-auto pr-0.5">
+                <DashboardSwitchboard
+                  hud={hud}
+                  hornLabel={hornLabel}
+                  onToggleStarter={onToggleStarter}
+                  onToggleDoors={onToggleDoors}
+                  onSetBlinker={onSetBlinker}
+                  onCycleLightMode={onToggleHeadlights}
+                  onSetHighBeamFlash={onSetHighBeamFlash}
+                  onToggleCabinLight={onToggleCabinLight}
+                  onCycleWiperMode={onToggleWipers}
+                  onSetHorn={onSetHorn}
+                  onCycleCamera={onCycleCamera}
+                  onToggleSteerMode={onToggleSteerMode}
+                  onResetRoad={onResetRoad}
+                  orientation={showTouchCluster || isShortScreen ? 'compact-grid' : 'vertical'}
+                  compact={isCoarse || isShortScreen}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* RIGHT FLANK: Vertical Driver Side Console (Tuas Rem Angin P + Retarder 0-3 + Persneling) */}
+          <div
+            className="pointer-events-auto flex max-h-full min-h-0 flex-col items-end gap-1.5 overflow-y-auto"
+            style={{
+              opacity: hudPrefs.opacity,
+              transform: `scale(${hudPrefs.dashScale})`,
+              transformOrigin: 'right top',
+            }}
+          >
+            <AirBrakeLever
+              engaged={hud.airBrake}
+              airBar={hud.airBar}
+              airPressure={hud.airPressure}
+              onToggle={onToggleAirBrake}
+              compact={isCoarse || hudPrefs.preset === 'minimal'}
+            />
+
+            <RetarderLever
+              level={hud.retarderLevel}
+              onSetLevel={onSetRetarderLevel}
+              compact={isCoarse || hudPrefs.preset === 'minimal'}
+            />
+
+            {/* Side-Console Persneling */}
+            <div className="flex flex-col items-end gap-1 rounded-xl border border-white/15 bg-[#0b1118]/92 p-1.5 shadow-2xl">
+              <div className="flex w-full items-center justify-between gap-2 px-0.5">
+                <span className="text-[9px] font-bold text-slate-400">GIGI</span>
+                <button
+                  type="button"
+                  onClick={onToggleManualGear}
+                  title="Ganti Transmisi Matik / Manual (M)"
+                  className={`cursor-pointer rounded border px-1.5 py-0.5 font-mono-num text-[9px] font-bold ${
+                    hud.manualGear
+                      ? 'border-amber-400/70 bg-amber-500/20 text-amber-300'
+                      : 'border-sky-400/50 bg-sky-500/15 text-sky-300'
+                  }`}
+                >
+                  {hud.manualGear ? 'M' : 'A'}
+                </button>
+              </div>
+              {!hud.manualGear ? (
+                <div className="flex items-center gap-1">
+                  {(['R', 'N', 'D'] as const).map((m) => {
+                    const active = hud.autoDriveMode === m;
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => onSetAutoDrive(m)}
+                        className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border font-mono-num text-xs font-bold ${
+                          active
+                            ? m === 'R'
+                              ? 'border-rose-400 bg-rose-500/35 text-rose-100'
+                              : m === 'N'
+                              ? 'border-amber-400 bg-amber-500/35 text-amber-100'
+                              : 'border-emerald-400 bg-emerald-500/35 text-emerald-100'
+                            : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => onShiftGear(-1)}
+                    className="flex h-8 w-7 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-sm font-bold text-slate-100"
+                  >
+                    −
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onSetGear(hud.gearIndex === -1 ? 0 : -1)}
+                    className={`flex h-8 min-w-[32px] cursor-pointer items-center justify-center rounded-lg border px-1 font-mono-num text-xs font-bold ${
+                      hud.gearIndex === -1
+                        ? 'border-rose-400 bg-rose-500/35 text-rose-100'
+                        : hud.gearIndex === 0
+                        ? 'border-amber-400 bg-amber-500/35 text-amber-100'
+                        : 'border-emerald-400 bg-emerald-500/35 text-emerald-100'
+                    }`}
+                  >
+                    {hud.gearLabel}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onShiftGear(1)}
+                    className="flex h-8 w-7 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-sm font-bold text-slate-100"
+                  >
+                    +
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* BOTTOM ROW: z-10 so Saklar drawer stays accessible above the steering wheel */}
+      <div className="relative z-10 flex shrink-0 flex-col gap-2">
         {/* Mobile toast fallback */}
         {hud.toastAlpha > 0.02 && hud.toastText && (
           <div className="flex justify-center md:hidden">
@@ -887,19 +1321,28 @@ export function HUD({
           </div>
         )}
 
-        {/* Bottom layout: Realistic controls (Pedals, Air Brake Lever, Retarder Lever, Switchboard, Persneling) ALWAYS available regardless of camera view! */}
+        {/* Bottom layout: 'kokpit'/'minimal' keep ONLY Steering/Speedometer left & Pedals right; 'bawah' uses classic full bottom console */}
         {showTouchCluster ? (
           <div className="pointer-events-none flex items-end justify-between gap-2">
-            {/* LEFT THUMB ZONE: Steering Wheel or Arrow Pads + Retarder Lever */}
-            <div className="pointer-events-auto flex flex-col items-start gap-1.5">
-              <div className="flex items-center gap-1.5">
-                <RetarderLever level={hud.retarderLevel} onSetLevel={onSetRetarderLevel} compact />
-                {hud.reverseAlert && (
-                  <span className="rounded-lg border border-rose-400/70 bg-rose-950/90 px-2 py-1 text-[10px] font-bold text-rose-200">
-                    MUNDUR
-                  </span>
-                )}
-              </div>
+            {/* LEFT THUMB ZONE: Steering Wheel or Arrow Pads */}
+            <div
+              className="pointer-events-auto flex flex-col items-start gap-1.5"
+              style={{
+                opacity: hudPrefs.opacity,
+                transform: `scale(${hudPrefs.pedalScale})`,
+                transformOrigin: 'left bottom',
+              }}
+            >
+              {hudPrefs.preset === 'bawah' && (
+                <div className="flex items-center gap-1.5">
+                  <RetarderLever level={hud.retarderLevel} onSetLevel={onSetRetarderLevel} compact />
+                  {hud.reverseAlert && (
+                    <span className="rounded-lg border border-rose-400/70 bg-rose-950/90 px-2 py-1 text-[10px] font-bold text-rose-200">
+                      MUNDUR
+                    </span>
+                  )}
+                </div>
+              )}
 
               {hud.steerMode === 'wheel' ? (
                 <div
@@ -955,9 +1398,9 @@ export function HUD({
               )}
             </div>
 
-            {/* CENTER ZONE: Always-accessible realistic bus switchboard + compact telemetry */}
-            <div className="pointer-events-auto flex min-w-0 flex-1 flex-col items-center gap-1.5">
-              {dockOpen && (
+            {/* CENTER ZONE: Tiny compact readout (+ bottom switchboard only in 'bawah' preset) */}
+            <div className="pointer-events-auto flex min-w-0 flex-1 flex-col items-center gap-1.5" style={{ opacity: hudPrefs.opacity }}>
+              {hudPrefs.preset === 'bawah' && dockOpen && (
                 <DashboardSwitchboard
                   hud={hud}
                   hornLabel={hornLabel}
@@ -988,96 +1431,110 @@ export function HUD({
                   <span className="hidden font-mono-num text-[10px] text-sky-300 sm:inline">
                     {hud.airBar.toFixed(1)}b
                   </span>
+                  <span className={`inline-flex items-center gap-0.5 font-mono-num text-[10px] ${hud.driverStress >= 68 ? 'text-rose-400' : 'text-amber-200'}`}>
+                    <Flame size={10} />
+                    {hud.driverStress}%
+                  </span>
                   <span className="font-mono-num text-[10px] text-slate-300">{hud.fuelPct}%</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setDockOpen((o) => !o)}
-                  className="flex cursor-pointer items-center gap-1 rounded-xl border border-white/15 bg-[#0b1118]/92 px-2.5 py-2 text-[10px] font-semibold text-slate-200 hover:text-white"
-                >
-                  {dockOpen ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
-                  <span className="hidden sm:inline">{dockOpen ? 'Tutup' : 'Saklar'}</span>
-                </button>
+                {hudPrefs.preset === 'bawah' && (
+                  <button
+                    type="button"
+                    onClick={() => setDockOpen((o) => !o)}
+                    className="flex cursor-pointer items-center gap-1 rounded-xl border border-white/15 bg-[#0b1118]/92 px-2.5 py-2 text-[10px] font-semibold text-slate-200 hover:text-white"
+                  >
+                    {dockOpen ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                  </button>
+                )}
               </div>
             </div>
 
-            {/* RIGHT THUMB ZONE: Persneling + Vertical Tuas Rem Angin + Realistic REM ANGIN & GAS Pedals */}
-            <div className="pointer-events-auto flex flex-col items-end gap-1.5">
-              <div className="flex items-center gap-1.5">
-                <div className="flex items-center gap-1 rounded-xl border border-white/15 bg-[#0b1118]/92 p-1.5 shadow-2xl">
-                  {!hud.manualGear ? (
-                    <div className="flex items-center gap-1">
-                      {(['R', 'N', 'D'] as const).map((m) => {
-                        const active = hud.autoDriveMode === m;
-                        return (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => onSetAutoDrive(m)}
-                            className={`flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border font-mono-num text-xs font-bold ${
-                              active
-                                ? m === 'R'
-                                  ? 'border-rose-400 bg-rose-500/35 text-rose-100'
-                                  : m === 'N'
-                                  ? 'border-amber-400 bg-amber-500/35 text-amber-100'
-                                  : 'border-emerald-400 bg-emerald-500/35 text-emerald-100'
-                                : 'border-white/10 bg-white/[0.04] text-slate-300'
-                            }`}
-                          >
-                            {m}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => onShiftGear(-1)}
-                        className="flex h-9 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-sm font-bold text-slate-100"
-                      >
-                        −
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onSetGear(hud.gearIndex === -1 ? 0 : -1)}
-                        className={`flex h-9 min-w-[34px] cursor-pointer items-center justify-center rounded-lg border px-1.5 font-mono-num text-xs font-bold ${
-                          hud.gearIndex === -1
-                            ? 'border-rose-400 bg-rose-500/35 text-rose-100'
-                            : hud.gearIndex === 0
-                            ? 'border-amber-400 bg-amber-500/35 text-amber-100'
-                            : 'border-emerald-400 bg-emerald-500/35 text-emerald-100'
-                        }`}
-                      >
-                        {hud.gearLabel}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onShiftGear(1)}
-                        className="flex h-9 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-sm font-bold text-slate-100"
-                      >
-                        +
-                      </button>
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    onClick={onToggleManualGear}
-                    title="Ganti Matik / Manual"
-                    className="flex h-9 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] px-2 font-mono-num text-[10px] font-bold text-slate-200"
-                  >
-                    {hud.manualGear ? 'M' : 'A'}
-                  </button>
-                </div>
+            {/* RIGHT THUMB ZONE: Realistic REM ANGIN & GAS Pedals (+ inline gear/air brake only in 'bawah' preset) */}
+            <div
+              className="pointer-events-auto flex flex-col items-end gap-1.5"
+              style={{
+                opacity: hudPrefs.opacity,
+                transform: `scale(${hudPrefs.pedalScale})`,
+                transformOrigin: 'right bottom',
+              }}
+            >
+              {hudPrefs.preset === 'bawah' && (
+                <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1 rounded-xl border border-white/15 bg-[#0b1118]/92 p-1.5 shadow-2xl">
+                    {!hud.manualGear ? (
+                      <div className="flex items-center gap-1">
+                        {(['R', 'N', 'D'] as const).map((m) => {
+                          const active = hud.autoDriveMode === m;
+                          return (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => onSetAutoDrive(m)}
+                              className={`flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg border font-mono-num text-xs font-bold ${
+                                active
+                                  ? m === 'R'
+                                    ? 'border-rose-400 bg-rose-500/35 text-rose-100'
+                                    : m === 'N'
+                                    ? 'border-amber-400 bg-amber-500/35 text-amber-100'
+                                    : 'border-emerald-400 bg-emerald-500/35 text-emerald-100'
+                                  : 'border-white/10 bg-white/[0.04] text-slate-300'
+                              }`}
+                            >
+                              {m}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => onShiftGear(-1)}
+                          className="flex h-9 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-sm font-bold text-slate-100"
+                        >
+                          −
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onSetGear(hud.gearIndex === -1 ? 0 : -1)}
+                          className={`flex h-9 min-w-[34px] cursor-pointer items-center justify-center rounded-lg border px-1.5 font-mono-num text-xs font-bold ${
+                            hud.gearIndex === -1
+                              ? 'border-rose-400 bg-rose-500/35 text-rose-100'
+                              : hud.gearIndex === 0
+                              ? 'border-amber-400 bg-amber-500/35 text-amber-100'
+                              : 'border-emerald-400 bg-emerald-500/35 text-emerald-100'
+                          }`}
+                        >
+                          {hud.gearLabel}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onShiftGear(1)}
+                          className="flex h-9 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] text-sm font-bold text-slate-100"
+                        >
+                          +
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={onToggleManualGear}
+                      title="Ganti Matik / Manual"
+                      className="flex h-9 cursor-pointer items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] px-2 font-mono-num text-[10px] font-bold text-slate-200"
+                    >
+                      {hud.manualGear ? 'M' : 'A'}
+                    </button>
+                  </div>
 
-                <AirBrakeLever
-                  engaged={hud.airBrake}
-                  airBar={hud.airBar}
-                  airPressure={hud.airPressure}
-                  onToggle={onToggleAirBrake}
-                  compact
-                />
-              </div>
+                  <AirBrakeLever
+                    engaged={hud.airBrake}
+                    airBar={hud.airBar}
+                    airPressure={hud.airPressure}
+                    onToggle={onToggleAirBrake}
+                    compact
+                  />
+                </div>
+              )}
 
               {showPedals && (
                 <PedalCluster
@@ -1091,10 +1548,56 @@ export function HUD({
               )}
             </div>
           </div>
+        ) : hudPrefs.preset !== 'bawah' ? (
+          /* Desktop Kokpit / Minimal bottom: clean open road center! */
+          <div className="flex items-end justify-between gap-3">
+            <div
+              className="pointer-events-auto hidden sm:block"
+              style={{
+                opacity: hudPrefs.opacity,
+                transform: `scale(${hudPrefs.dashScale})`,
+                transformOrigin: 'left bottom',
+              }}
+            >
+              <Speedometer hud={hud} />
+            </div>
+
+            <div className="flex items-center gap-2 rounded-lg border border-white/15 bg-[#0b1118]/92 px-3 py-1.5 sm:hidden">
+              <span className="font-mono-num text-xl font-bold text-white">{hud.speedKmh}</span>
+              <span className="text-[10px] text-slate-400">km/j</span>
+              <span className="font-display text-lg font-bold text-amber-400">{hud.gearLabel}</span>
+              <span className="font-mono-num text-[10px] text-amber-200">{hud.driverStress}%</span>
+            </div>
+
+            <div
+              className="pointer-events-auto"
+              style={{
+                opacity: hudPrefs.opacity,
+                transform: `scale(${hudPrefs.pedalScale})`,
+                transformOrigin: 'right bottom',
+              }}
+            >
+              <PedalCluster
+                gasPress={hud.gasPedal}
+                brakePress={hud.brakePedal}
+                airBrakeLocked={hud.airBrake}
+                compact={hudPrefs.preset === 'minimal'}
+                brakeHandlers={makeTouchHandlers('brake')}
+                gasHandlers={makeTouchHandlers('gas')}
+              />
+            </div>
+          </div>
         ) : (
         <div className="flex items-end justify-between gap-3">
           {/* Analog Speedometer Cluster (Desktop PC / Gamepad) */}
-          <div className="pointer-events-auto hidden sm:block">
+          <div
+            className="pointer-events-auto hidden sm:block"
+            style={{
+              opacity: hudPrefs.opacity,
+              transform: `scale(${hudPrefs.dashScale})`,
+              transformOrigin: 'left bottom',
+            }}
+          >
             <Speedometer hud={hud} />
           </div>
 
@@ -1108,7 +1611,14 @@ export function HUD({
           </div>
 
           {/* Unified Always-Available Realistic Desktop Control Console (independent of camera view!) */}
-          <div className="pointer-events-auto flex max-w-[78vw] flex-col items-end gap-1.5">
+          <div
+            className="pointer-events-auto flex max-w-[78vw] flex-col items-end gap-1.5"
+            style={{
+              opacity: hudPrefs.opacity,
+              transform: `scale(${hudPrefs.dashScale})`,
+              transformOrigin: 'right bottom',
+            }}
+          >
             {/* Switchboard (Lampu, DIM, Kabin, Wiper 4-tahap, Sein, Klakson, Pintu, Starter, Kamera) */}
             <div className="flex items-center gap-1.5">
               {dockOpen && (

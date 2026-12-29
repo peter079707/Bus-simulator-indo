@@ -279,22 +279,27 @@ export function DashboardSwitchboard({
   onToggleSteerMode: () => void;
   onResetRoad: () => void;
   compact?: boolean;
-  orientation?: 'horizontal' | 'vertical';
+  orientation?: 'horizontal' | 'vertical' | 'compact-grid';
 }) {
   const lightActive = hud.lightMode !== 'off' || hud.highBeamFlash;
   const isHigh = hud.lightMode === 'high' || hud.highBeamFlash;
   const isVert = orientation === 'vertical';
+  const isGrid = orientation === 'compact-grid';
 
   const containerCls = isVert
-    ? `grid grid-cols-2 gap-1 rounded-xl border border-white/15 bg-[#0b1118]/92 shadow-2xl ${
+    ? `grid grid-cols-2 gap-1 rounded-xl border border-white/15 bg-[#0b1118]/94 shadow-2xl ${
         compact ? 'p-1' : 'p-1.5'
       }`
-    : `hud-scroll flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-white/15 bg-[#0b1118]/92 shadow-2xl ${
+    : isGrid
+    ? 'grid grid-cols-4 gap-1 rounded-xl border border-white/15 bg-[#0b1118]/95 p-1.5 shadow-2xl sm:grid-cols-6'
+    : `hud-scroll flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-white/15 bg-[#0b1118]/94 shadow-2xl ${
         compact ? 'px-1.5 py-1' : 'px-2 py-1.5'
       }`;
 
   const btnBase = isVert
     ? 'flex w-full cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg border px-1.5 py-1.5 text-[9px] font-bold transition-colors'
+    : isGrid
+    ? 'flex min-w-[46px] cursor-pointer flex-col items-center justify-center gap-0.5 rounded-lg border px-1 py-1 text-[8.5px] font-bold leading-none transition-colors'
     : 'flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border px-2 py-1.5 text-[10px] font-bold transition-colors';
 
   return (
@@ -312,7 +317,7 @@ export function DashboardSwitchboard({
             : 'border-red-400/70 bg-red-500/20 text-red-200'
         }`}
       >
-        <Power size={isVert ? 14 : 13} />
+        <Power size={isVert ? 14 : isGrid ? 12 : 13} />
         <span className="whitespace-nowrap">{hud.engineOn ? 'ON' : hud.engineStarting ? '...' : 'STR'}</span>
       </button>
 
@@ -327,8 +332,8 @@ export function DashboardSwitchboard({
             : 'border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10'
         }`}
       >
-        {hud.doorsOpen ? <DoorOpen size={isVert ? 14 : 13} /> : <DoorClosed size={isVert ? 14 : 13} />}
-        <span className={isVert ? 'whitespace-nowrap' : 'hidden whitespace-nowrap sm:inline'}>Pintu</span>
+        {hud.doorsOpen ? <DoorOpen size={isVert ? 14 : isGrid ? 12 : 13} /> : <DoorClosed size={isVert ? 14 : isGrid ? 12 : 13} />}
+        <span className={isVert || isGrid ? 'whitespace-nowrap' : 'hidden whitespace-nowrap sm:inline'}>Pintu</span>
       </button>
 
       {/* Tuas Lampu Utama (OFF / KOTA / DEKAT / JAUH) */}
@@ -381,8 +386,8 @@ export function DashboardSwitchboard({
             : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10'
         }`}
       >
-        <Sun size={isVert ? 14 : 12} />
-        <span className={isVert ? 'whitespace-nowrap' : 'hidden whitespace-nowrap md:inline'}>Kabin</span>
+        <Sun size={isVert ? 14 : isGrid ? 12 : 12} />
+        <span className={isVert || isGrid ? 'whitespace-nowrap' : 'hidden whitespace-nowrap md:inline'}>Kabin</span>
       </button>
 
       {/* Tuas Wiper 4-Posisi (OFF / INT / LOW / HIGH) */}
@@ -403,7 +408,7 @@ export function DashboardSwitchboard({
       {/* Sein Kiri / Hazard / Sein Kanan */}
       <div
         className={
-          isVert
+          isVert || isGrid
             ? 'col-span-2 flex items-center justify-between gap-0.5 rounded-lg border border-white/10 bg-black/30 p-0.5'
             : 'flex shrink-0 items-center gap-0.5 border-x border-white/10 px-1'
         }
@@ -478,8 +483,8 @@ export function DashboardSwitchboard({
             : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10'
         }`}
       >
-        <Disc size={isVert ? 14 : 13} />
-        <span className={isVert ? 'whitespace-nowrap' : 'hidden whitespace-nowrap lg:inline'}>
+        <Disc size={isVert ? 14 : isGrid ? 12 : 13} />
+        <span className={isVert || isGrid ? 'whitespace-nowrap' : 'hidden whitespace-nowrap lg:inline'}>
           {hud.steerMode === 'wheel' ? 'Setir' : 'Panah'}
         </span>
       </button>
@@ -491,9 +496,9 @@ export function DashboardSwitchboard({
         title="Ganti Kamera (C)"
         className={`${btnBase} border-white/10 bg-white/[0.04] text-slate-200 hover:bg-white/10`}
       >
-        <Camera size={isVert ? 14 : 13} />
-        <span className={isVert ? 'max-w-[52px] truncate' : 'hidden whitespace-nowrap lg:inline'}>
-          {isVert ? hud.cameraLabel.split(' ')[0] : hud.cameraLabel}
+        <Camera size={isVert ? 14 : isGrid ? 12 : 13} />
+        <span className={isVert || isGrid ? 'max-w-[52px] truncate' : 'hidden whitespace-nowrap lg:inline'}>
+          {isVert || isGrid ? hud.cameraLabel.split(' ')[0] : hud.cameraLabel}
         </span>
       </button>
 
@@ -504,8 +509,8 @@ export function DashboardSwitchboard({
         title="Kembalikan ke Jalur (F)"
         className={`${btnBase} border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10`}
       >
-        <RotateCcw size={isVert ? 14 : 13} />
-        {isVert && <span className="whitespace-nowrap">Reset</span>}
+        <RotateCcw size={isVert ? 14 : isGrid ? 12 : 13} />
+        {(isVert || isGrid) && <span className="whitespace-nowrap">Reset</span>}
       </button>
     </div>
   );

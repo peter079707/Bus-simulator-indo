@@ -4,6 +4,7 @@ import {
   CloudRain,
   Coffee,
   DoorOpen,
+  Flame,
   Fuel,
   Lightbulb,
   Navigation,
@@ -33,6 +34,7 @@ export function Speedometer({ hud }: SpeedometerProps) {
   const lowAir = hud.airPressure <= 28;
   const lowFuel = hud.fuelPct <= 18;
   const lowEnergy = hud.driverEnergy <= 25;
+  const highStress = hud.driverStress >= 68;
   const repairBearingDeg = (-hud.nearestRepairBearingRad * 180) / Math.PI;
   const ticks = [0, 20, 40, 60, 80, 100];
 
@@ -219,6 +221,14 @@ export function Speedometer({ hud }: SpeedometerProps) {
             valueText={`${hud.driverEnergy}%`}
             pct={hud.driverEnergy}
             barClass={lowEnergy ? 'bg-red-500' : 'bg-orange-400'}
+          />
+
+          <GaugeBar
+            icon={<Flame size={10} className={highStress ? 'text-rose-400' : hud.driverStress < 28 ? 'text-emerald-400' : 'text-amber-300'} />}
+            label="Stres"
+            valueText={`${hud.driverStress}%`}
+            pct={hud.driverStress}
+            barClass={highStress ? 'bg-rose-500' : hud.driverStress < 28 ? 'bg-emerald-400' : 'bg-amber-400'}
           />
         </div>
       </div>

@@ -2,8 +2,10 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { BusAudioEngine } from './audio';
 import { buildBusModel, type BuiltBus } from './busBuilder';
+import { evaluateMissions, getRatingFareMultiplier } from './missions';
 import { NavVoiceAssistant } from './navVoice';
 import { fetchOsrmRiauRoute, getFallbackRoute, getGeoAtU, getStreetNameAtU, resolveRouteDef } from './osrm';
+import { buildDailyPiket } from './piket';
 import { clearSaveData, loadSaveData, persistSaveData } from './storage';
 import { createProceduralTextures, type ProceduralTexturePack } from './textures';
 import {
@@ -11,6 +13,7 @@ import {
   CAMERA_LABELS,
   DEFAULT_HEALTH,
   MOD_PRICES,
+  ROOM_ITEMS,
   createDefaultMod,
   formatRp,
   type BlinkerState,
@@ -18,6 +21,7 @@ import {
   type BusModState,
   type BusSpec,
   type CameraView,
+  type DailyPiketInfo,
   type GameMode,
   type GpsMapData,
   type HornMode,
@@ -26,7 +30,9 @@ import {
   type MissionMode,
   type NavAction,
   type RetarderLevel,
+  type RoomItemId,
   type SaveData,
+  type ShiftStage,
   type SteerControlMode,
   type TimePreset,
   type TrafficDensityMode,
@@ -64,6 +70,13 @@ interface TrafficCar {
   stoppedTime: number;
   damageTimer: number;
   passCooldown: number;
+  isNpcBus?: boolean;
+  npcName?: string;
+  npcPo?: string;
+  npcLine?: string;
+  npcAccent?: string;
+  npcStopTimer?: number;
+  npcStopCooldown?: number;
 }
 
 interface AmbientWalker {
@@ -249,8 +262,14 @@ export class TrayekEropaEngine {
   private camPinchDist = 0;
   private camPointers = new Map<number, { x: number; y: number }>();
 
-  // Mission / POI state
+  // Mission / Daily Piket Shift state
   private nextPoiIdx = 1; // 0 is Pool Depo, start heading to first stop
+  private shiftStage: ShiftStage = 'home';
+  private dailyPiket: DailyPiketInfo;
+  private piketStopsDone = 0;
+  private ceklokTime = '';
+  private nearbyNpcName = '';
+  private npcBusCount = 0;
   private passengers = 8;
   private stopTimeLeft = 195;
   private stopServed = false;
@@ -326,6 +345,7 @@ export class TrayekEropaEngine {
     this.trafficMode = this.save.preferences.trafficMode ?? 'normal';
     this.missionMode = this.save.preferences.missionMode;
     this.activeRouteId = this.save.preferences.routeId ?? (this.missionMode === 'akap' ? 'akap-kampar' : 'pku-sudirman');
+    this.dailyPiket = buildDailyPiket(this.save.shiftDay, this.save.level, this.save.lastPiketRouteId);
     this.applyTimePresetClock(this.timePreset);
 
     this.audio = new BusAudioEngine();
@@ -806,17 +826,70 @@ export class TrayekEropaEngine {
       2,
     );
 
+    const npcBusIndices = [2, 10, 18, 26];
+    const busBodyShape = new THREE.Shape();
+    busBodyShape.moveTo(-5.2, 0.44);
+    busBodyShape.lineTo(5.1, 0.44);
+    busBodyShape.quadraticCurveTo(5.45, 0.65, 5.42, 1.45);
+    busBodyShape.lineTo(5.26, 2.95);
+    busBodyShape.quadraticCurveTo(5.12, 3.22, 4.65, 3.24);
+    busBodyShape.lineTo(-4.85, 3.24);
+    busBodyShape.quadraticCurveTo(-5.3, 3.16, -5.32, 2.55);
+    busBodyShape.lineTo(-5.32, 0.65);
+    busBodyShape.closePath();
+    const npcBusBodyGeo = extrudeProfileCenteredX(busBodyShape, 2.42, 0.14, 0.1, 3);
+    const ledSignMat = new THREE.MeshBasicMaterial({ color: '#facc15' });
+
     const count = 34;
     for (let i = 0; i < count; i++) {
       const g = new THREE.Group();
       g.rotation.order = 'YXZ';
-      const isTruck = i % 7 === 5;
-      const isVan = !isTruck && i % 4 === 3;
-      const mat = bodyMatCache[i % bodyMatCache.length];
-      const vLen = isTruck ? 6.6 : isVan ? 4.8 : 4.35;
+      const npcSlot = npcBusIndices.indexOf(i);
+      const isNpcBus = npcSlot >= 0;
+      const colleague = isNpcBus ? this.dailyPiket.colleagues[npcSlot % this.dailyPiket.colleagues.length] : null;
+      const isTruck = !isNpcBus && i % 7 === 5;
+      const isVan = !isNpcBus && !isTruck && i % 4 === 3;
+      const mat = isNpcBus && colleague
+        ? new THREE.MeshStandardMaterial({ color: colleague.liveryHex, roughness: 0.22, metalness: 0.42 })
+        : bodyMatCache[i % bodyMatCache.length];
+      const vLen = isNpcBus ? 10.8 : isTruck ? 6.6 : isVan ? 4.8 : 4.35;
       const wheels: THREE.Object3D[] = [];
 
-      if (isTruck) {
+      if (isNpcBus && colleague) {
+        const body = new THREE.Mesh(npcBusBodyGeo, mat);
+        body.castShadow = true;
+        g.add(body);
+        // Panoramic tinted side windows + front windshield
+        const sideGlass = new THREE.Mesh(new THREE.BoxGeometry(2.58, 1.02, 8.85), glassMat);
+        sideGlass.position.set(0, 2.18, -0.15);
+        g.add(sideGlass);
+        const frontGlass = new THREE.Mesh(new THREE.BoxGeometry(2.22, 1.28, 0.16), glassMat);
+        frontGlass.position.set(0, 2.12, 5.26);
+        frontGlass.rotation.x = -0.12;
+        g.add(frontGlass);
+        // Glowing PO LED destination board on front brow
+        const ledBoard = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.24, 0.12), ledSignMat);
+        ledBoard.position.set(0, 2.94, 5.25);
+        g.add(ledBoard);
+        // Roof AC pod
+        const acPod = new THREE.Mesh(new THREE.BoxGeometry(1.65, 0.34, 3.2), cargoMat);
+        acPod.position.set(0, 3.42, 0.4);
+        g.add(acPod);
+        // Accent stripe along coach flanks
+        const stripe = new THREE.Mesh(
+          new THREE.BoxGeometry(2.62, 0.22, 10.1),
+          new THREE.MeshBasicMaterial({ color: colleague.accentHex }),
+        );
+        stripe.position.set(0, 1.38, -0.02);
+        g.add(stripe);
+        for (const sx of [-1.18, 1.18]) {
+          for (const sz of [3.2, -2.9]) {
+            const w = makeWheel(sx, sz, 1.38);
+            g.add(w);
+            wheels.push(w);
+          }
+        }
+      } else if (isTruck) {
         const cab = new THREE.Mesh(truckCabGeo, mat);
         cab.castShadow = true;
         g.add(cab);
@@ -894,11 +967,11 @@ export class TrayekEropaEngine {
       const brGeo = new THREE.BoxGeometry(0.46, 0.1, 0.08);
       const headlights: THREE.Mesh[] = [];
       const brakes: THREE.Mesh[] = [];
-      const fz = isTruck ? 3.25 : isVan ? 2.41 : 2.19;
-      const bz = isTruck ? -3.3 : isVan ? -2.41 : -2.18;
-      const hlY = isTruck ? 0.86 : isVan ? 0.86 : 0.78;
-      const brY = isTruck ? 0.88 : isVan ? 1.02 : 0.86;
-      for (const sx of [-0.66, 0.66]) {
+      const fz = isNpcBus ? 5.38 : isTruck ? 3.25 : isVan ? 2.41 : 2.19;
+      const bz = isNpcBus ? -5.36 : isTruck ? -3.3 : isVan ? -2.41 : -2.18;
+      const hlY = isNpcBus ? 0.92 : isTruck ? 0.86 : isVan ? 0.86 : 0.78;
+      const brY = isNpcBus ? 1.05 : isTruck ? 0.88 : isVan ? 1.02 : 0.86;
+      for (const sx of isNpcBus ? [-0.92, 0.92] : [-0.66, 0.66]) {
         const hl = new THREE.Mesh(hlGeo, new THREE.MeshBasicMaterial({ color: '#fef9c3' }));
         hl.position.set(sx, hlY, fz);
         g.add(hl);
@@ -908,24 +981,27 @@ export class TrayekEropaEngine {
         g.add(br);
         brakes.push(br);
       }
-      // Sleek rear LED connecting strip on modern sedans & vans
+      // Sleek rear LED connecting strip on modern sedans, vans & NPC buses
       if (!isTruck) {
-        const tailBar = new THREE.Mesh(new THREE.BoxGeometry(1.06, 0.045, 0.06), new THREE.MeshBasicMaterial({ color: '#7f1d1d' }));
+        const tailBar = new THREE.Mesh(
+          new THREE.BoxGeometry(isNpcBus ? 1.72 : 1.06, 0.05, 0.06),
+          new THREE.MeshBasicMaterial({ color: '#7f1d1d' }),
+        );
         tailBar.position.set(0, brY, bz);
         g.add(tailBar);
         brakes.push(tailBar);
       }
 
       const blinkerL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.09, 0.09), new THREE.MeshBasicMaterial({ color: '#451a03' }));
-      blinkerL.position.set(0.86, hlY, fz);
+      blinkerL.position.set(isNpcBus ? 1.12 : 0.86, hlY, fz);
       const blinkerR = blinkerL.clone();
       blinkerR.material = new THREE.MeshBasicMaterial({ color: '#451a03' });
-      blinkerR.position.set(-0.86, hlY, fz);
+      blinkerR.position.set(isNpcBus ? -1.12 : -0.86, hlY, fz);
       g.add(blinkerL, blinkerR);
 
       // Grounded soft radial contact shadow beneath every traffic vehicle
       const shadowQuad = new THREE.Mesh(
-        new THREE.PlaneGeometry(isTruck ? 3.2 : 2.8, vLen * 1.18),
+        new THREE.PlaneGeometry(isNpcBus ? 3.55 : isTruck ? 3.2 : 2.8, vLen * 1.15),
         new THREE.MeshBasicMaterial({
           map: this.tex.contactShadow,
           transparent: true,
@@ -944,7 +1020,7 @@ export class TrayekEropaEngine {
       const baseLane = dir * 3.85;
       const initU = ((i + 0.35) / count) % 1;
       const initS = this.world.sampleAt(initU);
-      const wheelRadius = 0.36 * (isTruck ? 1.08 : isVan ? 1.0 : 0.96);
+      const wheelRadius = isNpcBus ? 0.5 : 0.36 * (isTruck ? 1.08 : isVan ? 1.0 : 0.96);
       this.scene.add(g);
       this.cars.push({
         group: g,
@@ -953,8 +1029,8 @@ export class TrayekEropaEngine {
         baseLane,
         laneOff: baseLane,
         targetLane: baseLane,
-        speed: isTruck ? 6.8 : 8.5,
-        maxSpeed: (isTruck ? 7.6 : 9.6) + (i % 3) * 0.9,
+        speed: isNpcBus ? 7.8 : isTruck ? 6.8 : 8.5,
+        maxSpeed: isNpcBus ? 8.6 + (i % 2) * 0.7 : (isTruck ? 7.6 : 9.6) + (i % 3) * 0.9,
         length: vLen,
         active: true,
         headlights,
@@ -969,6 +1045,13 @@ export class TrayekEropaEngine {
         stoppedTime: 0,
         damageTimer: 0,
         passCooldown: 0,
+        isNpcBus,
+        npcName: colleague?.driverName,
+        npcPo: colleague?.poName,
+        npcLine: colleague?.lineCode,
+        npcAccent: colleague?.accentHex,
+        npcStopTimer: 0,
+        npcStopCooldown: isNpcBus ? 6 + npcSlot * 4 : 0,
       });
     }
     this.applyTrafficDensity();
@@ -976,12 +1059,21 @@ export class TrayekEropaEngine {
 
   private applyTrafficDensity(): void {
     const target = TRAFFIC_COUNTS[this.trafficMode];
-    // Evenly pick indices across the 34-car ring so traffic spreads cleanly around the loop
     const step = this.cars.length / Math.max(1, target);
     const activeSet = new Set<number>();
     for (let k = 0; k < target; k++) {
       activeSet.add(Math.floor(k * step) % this.cars.length);
     }
+    // Always keep colleague NPC PO Riau buses active on the map (at least 2 on 'sepi', all 4 otherwise!)
+    let npcKept = 0;
+    const npcTarget = this.trafficMode === 'sepi' ? 2 : 4;
+    this.cars.forEach((c, idx) => {
+      if (c.isNpcBus && npcKept < npcTarget) {
+        activeSet.add(idx);
+        npcKept++;
+      }
+    });
+    this.npcBusCount = npcKept;
     this.cars.forEach((c, idx) => {
       const wasActive = c.active;
       c.active = activeSet.has(idx);
@@ -1132,6 +1224,133 @@ export class TrayekEropaEngine {
   }
 
   // --- PUBLIC ACTIONS ---
+  public getDailyPiket(): DailyPiketInfo {
+    return this.dailyPiket;
+  }
+
+  /** Berangkat dari rumah menuju Kantor Pool untuk Ceklok In */
+  public startCommuteToPool(): void {
+    this.audio.unlock();
+    this.navVoice.unlock();
+    this.dailyPiket = buildDailyPiket(this.save.shiftDay, this.save.level, this.save.lastPiketRouteId);
+    if (this.activeRouteId !== this.dailyPiket.routeId) {
+      this.switchRoute(this.dailyPiket.routeId);
+    }
+    this.shiftStage = 'commute';
+    this.piketStopsDone = 0;
+    this.ceklokTime = '';
+    this.clockHour = this.dailyPiket.shiftStartHour;
+    this.mode = 'playing';
+    this.onModeChange?.('playing');
+    this.previewBusId = null;
+    this.spawnBus(this.save.activeBusId);
+    // Start slightly before the Kantor Pool depot (commuting from home area!)
+    const commuteSample = this.world.sampleAt(0.955);
+    this.pos.copy(commuteSample.point).addScaledVector(commuteSample.right, 4.0);
+    this.pos.y = commuteSample.point.y + ROAD_DECK_Y;
+    this.heading = commuteSample.yaw;
+    this.trailerHeading = commuteSample.yaw;
+    this.roadPitch = -Math.atan(commuteSample.slope);
+    this.speed = 0;
+    this.steerAngle = 0;
+    this.resetSuspension();
+    this.nextPoiIdx = 0; // Target = Pool Depo (Ceklok In!)
+    this.updatePoiBeacons();
+    this.updateLedToNextPoi();
+    this.clearTrafficNearBus(52);
+    this.engineOn = false;
+    this.engineStarting = false;
+    this.starterTimer = 0;
+    this.toast(`Hari ${this.dailyPiket.day}: Berangkat menuju Kantor Pool untuk Ceklok In!`, 'info');
+    this.navVoice.speak(`Selamat pagi. Menuju kantor pool untuk ceklok masuk dan mengambil tugas rute hari ini.`);
+    this.emitHud();
+  }
+
+  /** Punch in at Kantor Pool clock to officially receive today's assigned route */
+  public ceklokInToday(): void {
+    this.audio.playFareChime();
+    const h = Math.floor(((this.clockHour % 24) + 24) % 24);
+    const m = Math.floor((this.clockHour - Math.floor(this.clockHour)) * 60);
+    this.ceklokTime = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+    this.shiftStage = 'duty';
+    this.piketStopsDone = 0;
+    this.stopServed = false;
+    this.stopServiceTimer = 0;
+    this.nextPoiIdx = Math.min(1, this.world.pois.length - 1);
+    this.updatePoiBeacons();
+    this.updateLedToNextPoi();
+    this.toast(
+      `Ceklok In ${this.ceklokTime} · Tugas Piket: ${this.dailyPiket.routeTitle}`,
+      'success',
+    );
+    this.navVoice.speak(`Absen masuk tercatat pukul ${this.ceklokTime}. Tugas hari ini rute ${this.dailyPiket.routeTitle}. Selamat bertugas.`);
+    this.emitHud();
+  }
+
+  /** Punch out, collect daily shift salary + safety bonus, and advance to next workday */
+  public completeShiftAndNextDay(): { salary: number; safetyBonus: number; total: number } {
+    const salary = this.dailyPiket.baseSalaryRp;
+    const safetyBonus = Math.round((this.safetyScore / 100) * 65000);
+    const total = salary + safetyBonus;
+    this.save.money += total;
+    this.save.xp += 120;
+    this.save.totalShiftsDone += 1;
+    this.save.lastPiketRouteId = this.dailyPiket.routeId;
+    this.save.shiftDay += 1;
+    this.save.driverStress = Math.max(0, this.save.driverStress - 18);
+    this.save.dailyStopsServed = 0;
+    this.save.dailyPaxServed = 0;
+    this.save.dailyEarnings = 0;
+    this.save.claimedDailyIds = [];
+    this.save.lastMissionDay = this.save.shiftDay;
+    this.recalcLevel();
+    this.dailyPiket = buildDailyPiket(this.save.shiftDay, this.save.level, this.save.lastPiketRouteId);
+    this.shiftStage = 'home';
+    this.piketStopsDone = 0;
+    this.ceklokTime = '';
+    this.audio.playRestChime();
+    persistSaveData(this.save);
+    this.onSaveChange({ ...this.save });
+    this.toast(`Shift selesai! Gaji + Bonus (+${formatRp(total)})`, 'success');
+    this.setMode('title');
+    this.emitHud();
+    return { salary, safetyBonus, total };
+  }
+
+  public claimMission(missionId: string): { ok: boolean; message: string } {
+    const health = this.getBusHealth(this.bus.spec.id);
+    const list = evaluateMissions(this.save, {
+      safetyScore: this.safetyScore,
+      bodyHealth: health.body,
+      routeTitle: this.world.route.title,
+    });
+    const m = list.find((item) => item.id === missionId);
+    if (!m) return { ok: false, message: 'Misi tidak ditemukan' };
+    if (m.claimed) return { ok: false, message: 'Hadiah sudah diklaim' };
+    if (!m.completed) return { ok: false, message: 'Target misi belum tercapai' };
+
+    if (m.kind === 'daily') {
+      if (this.save.lastMissionDay !== this.save.shiftDay) {
+        this.save.claimedDailyIds = [];
+        this.save.lastMissionDay = this.save.shiftDay;
+      }
+      this.save.claimedDailyIds = Array.from(new Set([...this.save.claimedDailyIds, m.id]));
+    } else {
+      this.save.claimedStoryIds = Array.from(new Set([...this.save.claimedStoryIds, m.id]));
+    }
+
+    this.save.money += m.rewardRp;
+    this.save.xp += m.rewardXp;
+    this.save.poRating = Math.min(5, Math.round((this.save.poRating + m.rewardRating) * 100) / 100);
+    this.recalcLevel();
+    this.audio.playFareChime();
+    persistSaveData(this.save);
+    this.onSaveChange({ ...this.save });
+    this.toast(`Misi selesai: ${m.title} (+${formatRp(m.rewardRp)})`, 'success');
+    this.emitHud();
+    return { ok: true, message: `Hadiah +${formatRp(m.rewardRp)} & +${m.rewardRating.toFixed(2)}★ diterima!` };
+  }
+
   public startPlaying(mission?: MissionMode, routeId?: string): void {
     this.audio.unlock();
     const fromTitle = this.mode === 'title';
@@ -1150,6 +1369,10 @@ export class TrayekEropaEngine {
       this.engineOn = false;
       this.engineStarting = false;
       this.starterTimer = 0;
+      if (this.shiftStage === 'home') {
+        this.shiftStage = 'duty';
+        this.piketStopsDone = 0;
+      }
       this.toast(`Rute: ${this.world.route.title} — ketuk Starter untuk menyalakan mesin!`, 'info');
       this.lastNavVoiceKey = '';
       this.navVoice.speak(`Rute ${this.world.route.title}. Nyalakan mesin untuk memulai perjalanan.`);
@@ -1360,26 +1583,105 @@ export class TrayekEropaEngine {
   public restAndSleep(isRm = false): void {
     this.audio.playRestChime();
     this.speed = 0;
+    const hasAc = this.save.roomItems.includes('ac_room');
+    const hasBed = this.save.roomItems.includes('springbed');
     this.save.driverEnergy = 100;
-    this.clockHour = (this.clockHour + (isRm ? 0.75 : 4.5)) % 24;
+    const relief = isRm ? 52 : hasAc ? 100 : 78;
+    this.save.driverStress = Math.max(0, this.save.driverStress - relief);
+    this.clockHour = (this.clockHour + (isRm ? 0.75 : hasBed ? 3.5 : 4.5)) % 24;
     if (isRm) {
       this.unlockAchievement('rm_break');
       const bonus = 85000 + this.getBusMods(this.bus.spec.id).acLevel * 25000;
       this.save.money += bonus;
       this.sessionEarnings += bonus;
       this.advanceActivePoiIfAt('rm');
-      this.toast(`Istirahat di Rumah Makan · Energi 100% (+${formatRp(bonus)})`, 'success');
+      this.toast(`Istirahat di Rumah Makan · Energi 100%, Stres −${relief}% (+${formatRp(bonus)})`, 'success');
     } else {
       this.unlockAchievement('spbu_service');
       this.engineOn = false;
       this.engineStarting = false;
       this.starterTimer = 0;
       this.advanceActivePoiIfAt('spbu');
-      this.toast('Istirahat tidur selesai · Energi 100%! Ketuk Starter untuk lanjut', 'success');
+      this.toast(`Istirahat tidur selesai · Energi 100%, Stres turun! Ketuk Starter untuk lanjut`, 'success');
     }
     persistSaveData(this.save);
     this.onSaveChange({ ...this.save });
     this.emitHud();
+  }
+
+  public buyRoomItem(id: RoomItemId): { ok: boolean; message: string } {
+    const def = ROOM_ITEMS.find((r) => r.id === id);
+    if (!def) return { ok: false, message: 'Item tidak ditemukan' };
+    if (this.save.roomItems.includes(id)) return { ok: false, message: 'Sudah dimiliki' };
+    if (this.save.money < def.cost) return { ok: false, message: `Saldo kurang (${formatRp(def.cost)})` };
+    this.save.money -= def.cost;
+    this.save.roomItems = [...this.save.roomItems, id];
+    this.save.driverStress = Math.max(0, this.save.driverStress - 10);
+    this.audio.playFareChime();
+    persistSaveData(this.save);
+    this.onSaveChange({ ...this.save });
+    this.emitHud();
+    this.toast(`Membeli ${def.name} untuk Kamar Sopir!`, 'success');
+    return { ok: true, message: `${def.name} terpasang di kamar!` };
+  }
+
+  public useRoomActivity(action: 'coffee' | 'sleep' | 'tv'): { ok: boolean; message: string } {
+    const owned = this.save.roomItems;
+    if (action === 'coffee') {
+      const free = owned.includes('coffee_bar');
+      const cost = free ? 0 : 12000;
+      if (!free && this.save.money < cost) return { ok: false, message: 'Saldo kurang untuk beli kopi' };
+      this.save.money -= cost;
+      const stressCut = free ? 35 : 22;
+      this.save.driverStress = Math.max(0, this.save.driverStress - stressCut);
+      this.save.driverEnergy = Math.min(100, this.save.driverEnergy + (free ? 24 : 16));
+      this.audio.playRestChime();
+      persistSaveData(this.save);
+      this.onSaveChange({ ...this.save });
+      this.emitHud();
+      const msg = free ? `Ngopi O Riau gratis! Stres −${stressCut}%, Energi +24%` : `Ngopi santai (−${formatRp(cost)}). Stres −${stressCut}%`;
+      this.toast(msg, 'success');
+      return { ok: true, message: msg };
+    }
+    if (action === 'tv') {
+      if (!owned.includes('smart_tv')) return { ok: false, message: 'Beli TV Smart dulu untuk santai hiburan' };
+      this.save.driverStress = Math.max(0, this.save.driverStress - 45);
+      this.save.driverEnergy = Math.min(100, this.save.driverEnergy + 12);
+      this.clockHour = (this.clockHour + 0.5) % 24;
+      this.audio.playRestChime();
+      persistSaveData(this.save);
+      this.onSaveChange({ ...this.save });
+      this.emitHud();
+      const msg = 'Santai nonton TV & lagu Melayu! Stres −45%';
+      this.toast(msg, 'success');
+      return { ok: true, message: msg };
+    }
+    const hasAc = owned.includes('ac_room');
+    const hasBed = owned.includes('springbed');
+    this.speed = 0;
+    this.save.driverEnergy = 100;
+    this.save.driverStress = Math.max(0, this.save.driverStress - (hasAc ? 100 : 75));
+    this.clockHour = (this.clockHour + (hasBed ? 3.5 : 4.5)) % 24;
+    this.audio.playRestChime();
+    persistSaveData(this.save);
+    this.onSaveChange({ ...this.save });
+    this.emitHud();
+    const msg = hasAc ? 'Tidur nyenyak ber-AC! Energi 100% · Stres 0%' : 'Istirahat selesai! Energi 100% · Stres berkurang drastis';
+    this.toast(msg, 'success');
+    return { ok: true, message: msg };
+  }
+
+  public rewardMiniGame(bonusRp: number, bonusXp: number, stressRelief: number, label: string): void {
+    this.save.money += Math.max(0, bonusRp);
+    this.save.xp += Math.max(0, bonusXp);
+    this.sessionEarnings += Math.max(0, bonusRp);
+    this.save.driverStress = Math.max(0, this.save.driverStress - Math.max(0, stressRelief));
+    this.recalcLevel();
+    this.audio.playFareChime();
+    persistSaveData(this.save);
+    this.onSaveChange({ ...this.save });
+    this.emitHud();
+    this.toast(`${label} (+${formatRp(bonusRp)}, Stres −${stressRelief}%)`, 'success');
   }
 
   public toggleEngineStarter(): void {
@@ -1486,6 +1788,7 @@ export class TrayekEropaEngine {
       this.save.totalFines += 50000;
       this.sessionFines += 50000;
       this.safetyScore = Math.max(0, this.safetyScore - 8);
+      this.save.poRating = Math.max(1, Math.round((this.save.poRating - 0.05) * 100) / 100);
       this.audio.playFineAlert();
       this.toast(`Pintu dibuka saat jalan! Denda ${formatRp(50000)}`, 'danger');
       return;
@@ -2384,6 +2687,54 @@ export class TrayekEropaEngine {
       }
     });
 
+    // Update animated Gerbang Tol barrier arms & automatic e-Toll payment
+    for (const gate of this.world.tollGates) {
+      if (gate.paidCooldown > 0) gate.paidCooldown = Math.max(0, gate.paidCooldown - dt);
+      const busDist3 = Math.hypot(
+        busFrontX - gate.worldPos.x,
+        this.pos.y - gate.worldPos.y,
+        busFrontZ - gate.worldPos.z,
+      );
+      let anyNear = busDist3 < 34;
+      if (!anyNear) {
+        for (let ci = 0; ci < this.cars.length; ci++) {
+          const tc = this.cars[ci];
+          if (!tc.group.visible) continue;
+          const cp = tc.group.position;
+          if (Math.hypot(cp.x - gate.worldPos.x, cp.y - gate.worldPos.y, cp.z - gate.worldPos.z) < 26) {
+            anyNear = true;
+            break;
+          }
+        }
+      }
+      const targetOpen = anyNear ? 1 : 0;
+      gate.openRatio = THREE.MathUtils.damp(gate.openRatio, targetOpen, anyNear ? 7.5 : 4.0, dt);
+      gate.armLeft.rotation.z = -gate.openRatio * Math.PI * 0.46;
+      gate.armRight.rotation.z = gate.openRatio * Math.PI * 0.46;
+      const lampHex = anyNear ? '#22c55e' : '#ef4444';
+      gate.lampL.color.set(lampHex);
+      gate.lampR.color.set(lampHex);
+
+      if (this.mode === 'playing') {
+        const dx = busFrontX - gate.worldPos.x;
+        const dz = busFrontZ - gate.worldPos.z;
+        const near = Math.hypot(dx, this.pos.y - gate.worldPos.y, dz) < 22;
+        const signed = dx * gate.tangent.x + dz * gate.tangent.z;
+        if (near && gate.paidCooldown <= 0 && gate.lastFrontDist < 0 && signed >= 0 && Math.abs(this.speed) > 0.6) {
+          gate.paidCooldown = 14;
+          const fee = gate.feeRp;
+          this.save.money -= fee;
+          this.save.xp += 10;
+          this.recalcLevel();
+          this.audio.playFareChime();
+          this.toast(`e-Toll Berhasil · ${gate.name} (−${formatRp(fee)})`, 'info');
+          persistSaveData(this.save);
+          this.onSaveChange({ ...this.save });
+        }
+        gate.lastFrontDist = near ? signed : 0;
+      }
+    }
+
     const trafficSpeedScale = this.trafficMode === 'padat' ? 0.78 : this.trafficMode === 'sepi' ? 1.12 : 1.0;
     const weatherSpeedScale = this.weather === 'storm' ? 0.72 : this.weather === 'fog' ? 0.78 : this.weather === 'rain' ? 0.86 : 1.0;
 
@@ -2566,10 +2917,37 @@ export class TrayekEropaEngine {
       c.laneOff += THREE.MathUtils.clamp(laneErr * 2.6 * dt, -maxLatStep, maxLatStep);
       c.latVel = (c.laneOff - prevLane) / Math.max(0.001, dt);
 
+      // NPC Colleague Buses briefly stop at bus halts to serve passengers!
+      let npcStoppedAtHalt = false;
+      if (c.isNpcBus) {
+        c.npcStopCooldown = Math.max(0, (c.npcStopCooldown ?? 0) - dt);
+        if ((c.npcStopTimer ?? 0) > 0) {
+          c.npcStopTimer = Math.max(0, (c.npcStopTimer ?? 0) - dt);
+          npcStoppedAtHalt = true;
+          bestGap = 0.05;
+          leaderSpeed = 0;
+        } else if (c.npcStopCooldown <= 0 && c.dir === 1) {
+          for (const poi of this.world.pois) {
+            if (poi.kind !== 'stop') continue;
+            const dStop = arcAhead(c.u, poi.u, c.dir);
+            if (dStop > 1.5 && dStop < 20) {
+              if (dStop < 5.5 && c.speed < 2.5) {
+                c.npcStopTimer = 3.2;
+                c.npcStopCooldown = 26;
+                npcStoppedAtHalt = true;
+              }
+              bestGap = Math.min(bestGap, Math.max(0.05, dStop - 2.0));
+              leaderSpeed = 0;
+              break;
+            }
+          }
+        }
+      }
+
       // 5) Intelligent Driver Model (IDM) + courteous emergency brake around player bus!
       let accel: number;
-      if (c.damageTimer > 0) {
-        accel = -c.speed * 5.0;
+      if (c.damageTimer > 0 || npcStoppedAtHalt) {
+        accel = -c.speed * 4.5;
       } else {
         const s0 = busBlocking ? 7.2 : 5.2; // generous respectful buffer behind/in front of player bus!
         const T = busBlocking ? 1.65 : 1.35;
@@ -2670,8 +3048,8 @@ export class TrayekEropaEngine {
       (c.blinkerL.material as THREE.MeshBasicMaterial).color.set((hazardCar || relLat < -0.15) && blinkOn ? '#f59e0b' : '#451a03');
       (c.blinkerR.material as THREE.MeshBasicMaterial).color.set((hazardCar || relLat > 0.15) && blinkOn ? '#f59e0b' : '#451a03');
 
-      // HARD solid positional separation between bus (3 circles) and car (2 circles) — never pass through!
-      if (this.mode === 'playing') {
+      // HARD solid positional separation between bus & car — skip if separated vertically (Flyover vs lower road!)
+      if (this.mode === 'playing' && Math.abs(this.pos.y - roadTopY) < 2.8) {
         const busR = this.bus.spec.width * 0.5;
         const carR = c.length > 5.5 ? 1.15 : 0.98;
         const minSep = busR + carR;
@@ -2872,7 +3250,7 @@ export class TrayekEropaEngine {
       const oldSpeed = this.speed;
       this.isRegen = false;
 
-      const closest = this.world.findClosest(this.pos.x, this.pos.z);
+      const closest = this.world.findClosest(this.pos.x, this.pos.z, this.pos.y);
       const fx = Math.sin(this.heading);
       const fz = Math.cos(this.heading);
       const alignDir = fx * closest.sample.tangent.x + fz * closest.sample.tangent.z >= 0 ? 1 : -1;
@@ -2903,8 +3281,8 @@ export class TrayekEropaEngine {
       const midZ = this.pos.z + fz * (wb * 0.5);
       const frontX = this.pos.x + fx * wb;
       const frontZ = this.pos.z + fz * wb;
-      const busMidG = this.world.findClosest(midX, midZ);
-      const busFrontG = this.world.findClosest(frontX, frontZ);
+      const busMidG = this.world.findClosest(midX, midZ, this.pos.y);
+      const busFrontG = this.world.findClosest(frontX, frontZ, this.pos.y);
       const rearY = sampleSurfaceY(this.pos.x, this.pos.z, closest);
       const midY = sampleSurfaceY(midX, midZ, busMidG);
       const frontY = sampleSurfaceY(frontX, frontZ, busFrontG);
@@ -2930,10 +3308,10 @@ export class TrayekEropaEngine {
       const flZ = frontZ - rz * halfTrack;
       const frX = frontX + rx * halfTrack;
       const frZ = frontZ + rz * halfTrack;
-      const hRL = this.world.findClosest(rlX, rlZ);
-      const hRR = this.world.findClosest(rrX, rrZ);
-      const hFL = this.world.findClosest(flX, flZ);
-      const hFR = this.world.findClosest(frX, frZ);
+      const hRL = this.world.findClosest(rlX, rlZ, this.pos.y);
+      const hRR = this.world.findClosest(rrX, rrZ, this.pos.y);
+      const hFL = this.world.findClosest(flX, flZ, this.pos.y);
+      const hFR = this.world.findClosest(frX, frZ, this.pos.y);
       const yRL = sampleSurfaceY(rlX, rlZ, hRL);
       const yRR = sampleSurfaceY(rrX, rrZ, hRR);
       const yFL = sampleSurfaceY(flX, flZ, hFL);
@@ -3013,11 +3391,23 @@ export class TrayekEropaEngine {
         health.tempC = THREE.MathUtils.damp(health.tempC, 82, 0.3, dt);
       }
 
-      // Driver stamina drops gradually (faster at night!)
+      // Driver stamina drops gradually (faster at night!) & Burnout/Stress meter (inspired by KRL War)
+      const isNight = this.clockHour >= 21 || this.clockHour < 5;
       if (Math.abs(this.speed) > 1.0) {
-        const isNight = this.clockHour >= 21 || this.clockHour < 5;
         this.save.driverEnergy = Math.max(5, this.save.driverEnergy - (isNight ? 0.42 : 0.22) * dt);
       }
+      let stressRate = 0;
+      if (this.trafficMode === 'padat') stressRate += 0.55;
+      if (this.weather === 'storm') stressRate += 0.55;
+      else if (this.weather === 'rain') stressRate += 0.25;
+      if (this.stopTimeLeft <= 0) stressRate += 0.65;
+      if (this.save.driverEnergy < 28) stressRate += 0.45;
+      if (health.engine < 45 || health.body < 45) stressRate += 0.35;
+      if (Math.abs(this.speed) < 0.8 && this.engineOn && !this.doorsOpen && this.trafficMode === 'padat') stressRate += 0.3;
+      // Comfort relief from AC, TV, calm open-road cruising
+      const comfortRelief = mods.acLevel * 0.16 + mods.tvLevel * 0.1 + (this.trafficMode === 'sepi' && Math.abs(this.speed) > 4 ? 0.22 : 0);
+      stressRate -= comfortRelief;
+      this.save.driverStress = THREE.MathUtils.clamp(this.save.driverStress + stressRate * dt, 0, 100);
 
       // Service Air Brake Pedal (continuous pneumatic pressure modulation + release hiss!)
       this.brakeApplied = brk > 0.08 || this.airBrake;
@@ -3294,12 +3684,32 @@ export class TrayekEropaEngine {
           const up = poi.kind === 'stop' ? this.boardingCount : 0;
           const down = poi.kind === 'stop' ? this.alightingCount : 0;
           this.passengers = Math.max(0, Math.min(spec.capacity, this.passengers + up - down));
-          // Base Rupiah fare scales dramatically with AKAP + Multimedia TV + AC mods!
-          const perPax = (this.missionMode === 'akap' ? 65000 : 12000) + mods.tvLevel * 4500 + mods.acLevel * 5500;
-          const totalGain = up * perPax + (this.stopTimeLeft > 0 ? (this.missionMode === 'akap' ? 95000 : 35000) : 0);
+          // Base Rupiah fare scales with AKAP + TV/AC + Warung-style PO Star Rating multiplier!
+          const ratingMult = getRatingFareMultiplier(this.save.poRating);
+          const perPax = Math.round(
+            ((this.missionMode === 'akap' ? 65000 : 12000) + mods.tvLevel * 4500 + mods.acLevel * 5500) *
+              ratingMult,
+          );
+          const calmBonus = this.save.driverStress < 28 ? (this.missionMode === 'akap' ? 25000 : 12000) : 0;
+          const totalGain = up * perPax + (this.stopTimeLeft > 0 ? (this.missionMode === 'akap' ? 95000 : 35000) : 0) + calmBonus;
           this.save.money += totalGain;
           this.save.xp += 35 + up * 8;
           this.save.totalPassengers += up;
+          if (this.save.lastMissionDay !== this.save.shiftDay) {
+            this.save.dailyStopsServed = 0;
+            this.save.dailyPaxServed = 0;
+            this.save.dailyEarnings = 0;
+            this.save.claimedDailyIds = [];
+            this.save.lastMissionDay = this.save.shiftDay;
+          }
+          if (poi.kind === 'stop') {
+            this.save.dailyStopsServed += 1;
+            this.save.dailyPaxServed += up;
+            const ratingBoost =
+              (this.safetyScore >= 85 ? 0.06 : 0.03) + (mods.acLevel > 0 ? 0.02 : 0) + (mods.tvLevel > 0 ? 0.015 : 0);
+            this.save.poRating = Math.min(5, Math.round((this.save.poRating + ratingBoost) * 100) / 100);
+          }
+          this.save.dailyEarnings += totalGain;
           this.sessionEarnings += totalGain;
           this.sessionStops += 1;
           this.recalcLevel();
@@ -3311,15 +3721,25 @@ export class TrayekEropaEngine {
 
           const servedName = poi.name;
           const servedKind = poi.kind;
+          if (this.shiftStage === 'duty' && servedKind === 'stop') {
+            this.piketStopsDone += 1;
+            if (this.piketStopsDone >= this.dailyPiket.stopsGoal) {
+              this.shiftStage = 'done';
+              this.toast('Target piket tercapai! Ceklok Out di Pool untuk ambil gaji.', 'success');
+              this.navVoice.speak('Target piket hari ini selesai. Silakan ceklok keluar untuk menerima gaji.');
+            }
+          }
           this.advanceToNextPoi();
           persistSaveData(this.save);
           this.onSaveChange({ ...this.save });
-          this.toast(
-            servedKind === 'stop'
-              ? `${up} naik, ${down} turun (+${formatRp(totalGain)})`
-              : `Check-in ${servedName}! Lanjut ke halte berikutnya`,
-            'success',
-          );
+          if (this.shiftStage !== 'done') {
+            this.toast(
+              servedKind === 'stop'
+                ? `${up} naik, ${down} turun (+${formatRp(totalGain)})${calmBonus > 0 ? ' · Bonus Tenang!' : ''}`
+                : `Check-in ${servedName}! Lanjut ke halte berikutnya`,
+              'success',
+            );
+          }
         }
       }
 
@@ -3777,6 +4197,43 @@ export class TrayekEropaEngine {
     }
     ctx.stroke();
 
+    // Highlight elevated Flyover stretches cleanly on mini-map
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 2.2;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    let inFly = false;
+    for (let i = 0; i <= this.world.sampleCount; i += 3) {
+      const idx = i % this.world.sampleCount;
+      const fly = this.world.isOnFlyover(idx / this.world.sampleCount);
+      const p = this.world.samples[idx].point;
+      if (fly) {
+        if (!inFly) ctx.moveTo(tx(p.x), tz(p.z));
+        else ctx.lineTo(tx(p.x), tz(p.z));
+        inFly = true;
+      } else {
+        inFly = false;
+      }
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Gerbang Tol plazas (emerald 'T' badges)
+    for (const gate of this.world.tollGates) {
+      const gx = tx(gate.worldPos.x);
+      const gz = tz(gate.worldPos.z);
+      ctx.fillStyle = '#059669';
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(gx - 5, gz - 5, 10, 10);
+      ctx.strokeRect(gx - 5, gz - 5, 10, 10);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 7.5px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('T', gx, gz + 0.5);
+    }
+
     // Iconic Riau monuments & government offices (gold/emerald diamonds)
     for (const lm of this.world.landmarks) {
       const lx = tx(lm.x);
@@ -3828,6 +4285,28 @@ export class TrayekEropaEngine {
         ctx.stroke();
       }
     });
+
+    // Live NPC Colleague PO Riau Buses on Mini-Map radar!
+    let closestNpcDist = 42;
+    let closestNpcLabel = '';
+    this.cars.forEach((c) => {
+      if (!c.active || !c.isNpcBus) return;
+      const nx = c.group.position.x;
+      const nz = c.group.position.z;
+      const d = Math.hypot(nx - this.pos.x, nz - this.pos.z);
+      if (d < closestNpcDist) {
+        closestNpcDist = d;
+        closestNpcLabel = `${c.npcName ?? 'Rekan'} · ${c.npcPo ?? 'PO Riau'}`;
+      }
+      ctx.fillStyle = c.npcAccent ?? '#2dd4bf';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(tx(nx), tz(nz), 3.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    });
+    this.nearbyNpcName = closestNpcLabel;
 
     // Traffic dots
     ctx.fillStyle = this.trafficMode === 'padat' ? 'rgba(251,146,60,0.85)' : 'rgba(203,213,225,0.75)';
@@ -3922,6 +4401,38 @@ export class TrayekEropaEngine {
       nearestRepairBearingRad: spbuInfo.bearing,
       nearestRepairName: spbuInfo.poi.name,
       driverEnergy: Math.round(this.save.driverEnergy),
+      driverStress: Math.round(this.save.driverStress),
+      shiftDay: this.dailyPiket.day,
+      shiftStage: this.shiftStage,
+      piketStopsDone: this.piketStopsDone,
+      piketStopsGoal: this.dailyPiket.stopsGoal,
+      piketRouteId: this.dailyPiket.routeId,
+      piketRouteTitle: this.dailyPiket.routeTitle,
+      piketRouteRegion: this.dailyPiket.routeRegion,
+      piketRouteMode: this.dailyPiket.mode,
+      ceklokTime: this.ceklokTime,
+      npcBusCount: this.npcBusCount,
+      nearbyNpcName: this.nearbyNpcName,
+      poRating: Math.round(this.save.poRating * 10) / 10,
+      ...(() => {
+        const ms = evaluateMissions(this.save, {
+          safetyScore: this.safetyScore,
+          bodyHealth: health.body,
+          routeTitle: this.world.route.title,
+        });
+        const claimable = ms.filter((x) => x.claimable).length;
+        const active = ms.find((x) => !x.claimed) ?? ms[0];
+        const prog = active
+          ? active.metric === 'dailyEarnings'
+            ? `${formatRp(active.current)}/${formatRp(active.target)}`
+            : `${active.current}/${active.target}`
+          : '';
+        return {
+          claimableMissions: claimable,
+          activeMissionTitle: active ? active.title : '',
+          activeMissionProgress: prog,
+        };
+      })(),
       passengers: this.passengers,
       capacity: spec.capacity,
       money: Math.floor(this.save.money),

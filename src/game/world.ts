@@ -73,6 +73,22 @@ export interface LandmarkMeta {
   color: string;
 }
 
+export interface TollGateNode {
+  u: number;
+  name: string;
+  feeRp: number;
+  group: THREE.Group;
+  armLeft: THREE.Group;
+  armRight: THREE.Group;
+  lampL: THREE.MeshBasicMaterial;
+  lampR: THREE.MeshBasicMaterial;
+  worldPos: THREE.Vector3;
+  tangent: THREE.Vector3;
+  openRatio: number;
+  lastFrontDist: number;
+  paidCooldown: number;
+}
+
 interface StreamItem {
   obj: THREE.Object3D;
   x: number;
@@ -95,6 +111,7 @@ export interface BuiltWorld {
   facadeMaterials: THREE.MeshStandardMaterial[];
   pois: PoiNode[];
   lights: TrafficLightNode[];
+  tollGates: TollGateNode[];
   colliders: SolidCollider[];
   roadBranches: RoadBranch[];
   landmarks: LandmarkMeta[];
@@ -102,9 +119,10 @@ export interface BuiltWorld {
   sunDisc: THREE.Mesh;
   moonDisc: THREE.Mesh;
   sampleAt: (u: number) => RoadSample;
-  findClosest: (x: number, z: number) => { sample: RoadSample; distSq: number; lateral: number };
+  findClosest: (x: number, z: number, preferY?: number) => { sample: RoadSample; distSq: number; lateral: number };
   getTerrainY: (x: number, z: number) => number;
   isOnBridge: (u: number) => boolean;
+  isOnFlyover: (u: number) => boolean;
   updateStreaming: (playerX: number, playerZ: number) => void;
   dispose: () => void;
 }
@@ -112,7 +130,7 @@ export interface BuiltWorld {
 export const ROAD_DECK_Y = 0.04;
 export const SIDEWALK_Y = 0.16;
 
-const SAMPLE_COUNT = 2112; // 960 x skala peta 2.2, jarak antar sampel tetap
+const SAMPLE_COUNT = 960;
 
 function lerpAngle(a: number, b: number, t: number): number {
   const diff = Math.atan2(Math.sin(b - a), Math.cos(b - a));
@@ -177,6 +195,130 @@ export function buildWorld(
     }
   }
 
+  const [bU0, bU1] = route.bridgeURange;
+  const isOnBridge = (u: number) => {
+    const nu = ((u % 1) + 1) % 1;
+    return nu >= bU0 && nu <= bU1;
+  };
+
+  // --- AUTO-DETECT ROAD SELF-CROSSINGS & BUILD SMOOTH 3D FLYOVER ARCHES ---
+  const flyoverLift = new Float32Array(SAMPLE_COUNT);
+  const flyoverPeaks: number[] = [];
+  const usedCrossingPairs: { i: number; j: number }[] = [];
+  const minGapSamples = 72;
+  const crossThreshSq = 22.5 * 22.5;
+
+  for (let i = 0; i < SAMPLE_COUNT; i += 2) {
+    const pi = samples[i].point;
+    for (let j = i + minGapSamples; j < SAMPLE_COUNT; j += 2) {
+      const gap = Math.min(j - i, SAMPLE_COUNT - (j - i));
+      if (gap < minGapSamples) continue;
+      const pj = samples[j].point;
+      const dx = pi.x - pj.x;
+      const dz = pi.z - pj.z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 >= crossThreshSq) continue;
+      // Avoid duplicate lifts inside the same crossing cluster
+      const alreadyClustered = usedCrossingPairs.some(
+        (cp) =>
+          (Math.abs(cp.i - i) < 42 || Math.abs(cp.i - i) > SAMPLE_COUNT - 42) &&
+          (Math.abs(cp.j - j) < 42 || Math.abs(cp.j - j) > SAMPLE_COUNT - 42),
+      );
+      if (alreadyClustered) continue;
+
+      // Refine exact closest pair around (i, j)
+      let bestI = i;
+      let bestJ = j;
+      let bestD2 = d2;
+      for (let oi = -12; oi <= 12; oi += 2) {
+        const ti = (i + oi + SAMPLE_COUNT) % SAMPLE_COUNT;
+        const pti = samples[ti].point;
+        for (let oj = -12; oj <= 12; oj += 2) {
+          const tj = (j + oj + SAMPLE_COUNT) % SAMPLE_COUNT;
+          const g2 = Math.min(Math.abs(tj - ti), SAMPLE_COUNT - Math.abs(tj - ti));
+          if (g2 < minGapSamples - 8) continue;
+          const ptj = samples[tj].point;
+          const cd2 = (pti.x - ptj.x) ** 2 + (pti.z - ptj.z) ** 2;
+          if (cd2 < bestD2) {
+            bestD2 = cd2;
+            bestI = ti;
+            bestJ = tj;
+          }
+        }
+      }
+      usedCrossingPairs.push({ i: bestI, j: bestJ });
+
+      // Skip lifting if already separated vertically by >= 5.6m
+      const yDiff = Math.abs(samples[bestI].point.y - samples[bestJ].point.y);
+      if (yDiff >= 5.6) continue;
+
+      // Pick the span that is NOT on the river bridge to lift into the Flyover
+      const uI = bestI / SAMPLE_COUNT;
+      const uJ = bestJ / SAMPLE_COUNT;
+      const liftIdx = isOnBridge(uJ) && !isOnBridge(uI) ? bestI : bestJ;
+      const underIdx = liftIdx === bestI ? bestJ : bestI;
+      const requiredY = samples[underIdx].point.y + 6.7;
+      const deltaY = Math.max(0, requiredY - samples[liftIdx].point.y);
+      if (deltaY < 0.8) continue;
+
+      flyoverPeaks.push(liftIdx);
+      const flatHalf = 18;
+      const rampLen = 38;
+      const rampHalf = flatHalf + rampLen;
+      for (let off = -rampHalf; off <= rampHalf; off++) {
+        const k = (liftIdx + off + SAMPLE_COUNT) % SAMPLE_COUNT;
+        const aOff = Math.abs(off);
+        let shaped = 1;
+        if (aOff > flatHalf) {
+          const norm = (aOff - flatHalf) / rampLen;
+          shaped = 0.5 * (1 + Math.cos(norm * Math.PI));
+        }
+        flyoverLift[k] = Math.max(flyoverLift[k], deltaY * shaped);
+      }
+    }
+  }
+
+  for (let i = 0; i < SAMPLE_COUNT; i++) {
+    samples[i].point.y += flyoverLift[i];
+  }
+  const flyoverMask = new Uint8Array(SAMPLE_COUNT);
+  for (let i = 0; i < SAMPLE_COUNT; i++) {
+    if (flyoverLift[i] > 1.15) flyoverMask[i] = 1;
+  }
+  const isOnFlyover = (u: number) => {
+    const idx = Math.floor((((u % 1) + 1) % 1) * SAMPLE_COUNT) % SAMPLE_COUNT;
+    return flyoverMask[idx] === 1;
+  };
+
+  // Detect ANY remaining same-grade road overlap so curbs/sidewalks/guardrails NEVER slice asphalt!
+  const suppressSide = new Uint8Array(SAMPLE_COUNT);
+  for (let i = 0; i < SAMPLE_COUNT; i++) {
+    if (flyoverMask[i]) continue;
+    const pi = samples[i].point;
+    for (let j = 0; j < SAMPLE_COUNT; j += 2) {
+      const gap = Math.min(Math.abs(j - i), SAMPLE_COUNT - Math.abs(j - i));
+      if (gap < 56) continue;
+      const pj = samples[j].point;
+      if (Math.abs(pi.y - pj.y) >= 4.4) continue;
+      const d2 = (pi.x - pj.x) ** 2 + (pi.z - pj.z) ** 2;
+      if (d2 < 23.5 * 23.5) {
+        suppressSide[i] = 1;
+        break;
+      }
+    }
+  }
+  // Helper: is world point too close to another (lower) road centerline? (prevents flyover piers on asphalt)
+  const isClearOfLowerRoad = (x: number, z: number, excludeIdx: number, minDist = 11.2): boolean => {
+    const m2 = minDist * minDist;
+    for (let j = 0; j < SAMPLE_COUNT; j += 2) {
+      const gap = Math.min(Math.abs(j - excludeIdx), SAMPLE_COUNT - Math.abs(j - excludeIdx));
+      if (gap < 56) continue;
+      const p = samples[j].point;
+      if ((p.x - x) ** 2 + (p.z - z) ** 2 < m2) return false;
+    }
+    return true;
+  };
+
   // Recompute clean perpendicular right vectors, yaw, slope & cumulative arc length from smoothed samples
   const arcLen = new Float32Array(SAMPLE_COUNT + 1);
   for (let i = 0; i < SAMPLE_COUNT; i++) {
@@ -192,7 +334,7 @@ export function buildWorld(
     cur.tangent.set(tx, dy / segLen, tz).normalize();
     cur.right.set(-tz, 0, tx).normalize();
     cur.yaw = Math.atan2(tx, tz);
-    cur.slope = THREE.MathUtils.clamp(dy / segLen, -0.09, 0.09);
+    cur.slope = THREE.MathUtils.clamp(dy / segLen, -0.11, 0.11);
   }
   const totalArcLen = Math.max(1, arcLen[SAMPLE_COUNT]);
 
@@ -229,24 +371,32 @@ export function buildWorld(
     return interpolateSample(samples[i0], samples[i1], t, nu);
   };
 
-  // Segment-projected closest point (tight stride = 2 so sharp corners never jump!)
-  const findClosest = (x: number, z: number) => {
+  // Segment-projected closest point (height-aware on Flyovers so bus never snaps to wrong level!)
+  const findClosest = (x: number, z: number, preferY?: number) => {
     let bestIdx = 0;
-    let bestDistSq = Infinity;
+    let bestScore = Infinity;
     for (let i = 0; i < SAMPLE_COUNT; i += 2) {
       const p = samples[i].point;
-      const d2 = (p.x - x) ** 2 + (p.z - z) ** 2;
-      if (d2 < bestDistSq) {
-        bestDistSq = d2;
+      let score = (p.x - x) ** 2 + (p.z - z) ** 2;
+      if (preferY !== undefined) {
+        const dy = Math.max(0, Math.abs(p.y - preferY) - 2.1);
+        score += dy * dy * 18;
+      }
+      if (score < bestScore) {
+        bestScore = score;
         bestIdx = i;
       }
     }
     for (let off = -4; off <= 4; off++) {
       const i = (bestIdx + off + SAMPLE_COUNT) % SAMPLE_COUNT;
       const p = samples[i].point;
-      const d2 = (p.x - x) ** 2 + (p.z - z) ** 2;
-      if (d2 < bestDistSq) {
-        bestDistSq = d2;
+      let score = (p.x - x) ** 2 + (p.z - z) ** 2;
+      if (preferY !== undefined) {
+        const dy = Math.max(0, Math.abs(p.y - preferY) - 2.1);
+        score += dy * dy * 18;
+      }
+      if (score < bestScore) {
+        bestScore = score;
         bestIdx = i;
       }
     }
@@ -272,12 +422,6 @@ export function buildWorld(
     const s = interpolateSample(samples[best.ia], samples[best.ib], best.t, u);
     const lateral = (x - s.point.x) * s.right.x + (z - s.point.z) * s.right.z;
     return { sample: s, distSq: best.d2, lateral };
-  };
-
-  const [bU0, bU1] = route.bridgeURange;
-  const isOnBridge = (u: number) => {
-    const nu = ((u % 1) + 1) % 1;
-    return nu >= bU0 && nu <= bU1;
   };
 
   // Compute safe river surface Y directly beneath the lowest point of the bridge span
@@ -306,7 +450,7 @@ export function buildWorld(
       }
     }
     const dist = Math.sqrt(bestD2);
-    const roadY = samples[bestI].point.y;
+    const roadY = samples[bestI].point.y - flyoverLift[bestI];
     const baseFlat = -0.35;
     // Smooth blend: flush slightly under road deck -> gentle falloff toward natural ground
     let y: number;
@@ -320,9 +464,6 @@ export function buildWorld(
       const outerY = baseFlat + Math.sin(x * 0.011) * Math.cos(z * 0.013) * 0.55;
       y = (roadY - 0.36) * (1 - sm) + outerY * sm;
     }
-
-    // Jangan gali sungai di bawah ruas jalan lain yang bukan jembatan
-    if (dist <= 14 && !isOnBridge(bestI / SAMPLE_COUNT)) return y;
 
     // Carve smooth river channel perpendicular beneath bridge center (width ~64m)
     const alongBridge = (x - bridgeMidSample.point.x) * riverFwdX + (z - bridgeMidSample.point.z) * riverFwdZ;
@@ -468,6 +609,7 @@ export function buildWorld(
     material: THREE.Material,
     uvScaleV: number,
     useVertNormals = true,
+    skipMask?: Uint8Array,
   ) => {
     const pos: number[] = [];
     const uv: number[] = [];
@@ -509,12 +651,8 @@ export function buildWorld(
         ptsB[i].x, ptsB[i].y, ptsB[i].z,
       );
       uv.push(0, vCoord, 1, vCoord);
-      const onOtherRoad = (p: THREE.Vector3) => findClosest(p.x, p.z).distSq < 49;
-      const crossing =
-        Math.min(Math.abs(offsetA), Math.abs(offsetB)) >= 7.5 &&
-        i < SAMPLE_COUNT &&
-        (onOtherRoad(ptsA[i]) || onOtherRoad(ptsB[i]) || onOtherRoad(ptsA[i + 1]) || onOtherRoad(ptsB[i + 1]));
-      if (i < SAMPLE_COUNT && !crossing) {
+      if (i < SAMPLE_COUNT) {
+        if (skipMask && (skipMask[i] || skipMask[(i + 1) % SAMPLE_COUNT])) continue;
         const k = i * 2;
         const n = (i + 1) * 2;
         idx.push(k, k + 1, n, k + 1, n + 1, n);
@@ -562,26 +700,30 @@ export function buildWorld(
     roughness: 0.96,
   });
 
-  // Generous sloped green grass embankments firmly anchored into sculpted terrain
-  buildRibbon(-16.2, -11.4, -1.65, 0.02, vergeMaterial, sidewalkUvV);
-  buildRibbon(11.4, 16.2, 0.02, -1.65, vergeMaterial, sidewalkUvV);
+  // Suppress grass embankments on BOTH overlapping grade crossings AND elevated Flyover spans!
+  const noVergeMask = new Uint8Array(SAMPLE_COUNT);
+  for (let i = 0; i < SAMPLE_COUNT; i++) {
+    noVergeMask[i] = suppressSide[i] || flyoverMask[i] ? 1 : 0;
+  }
+  buildRibbon(-16.2, -11.4, -1.65, 0.02, vergeMaterial, sidewalkUvV, true, noVergeMask);
+  buildRibbon(11.4, 16.2, 0.02, -1.65, vergeMaterial, sidewalkUvV, true, noVergeMask);
 
-  // Sidewalks
-  buildRibbon(-11.4, -8.1, SIDEWALK_Y, SIDEWALK_Y, sidewalkMaterial, sidewalkUvV);
-  buildRibbon(8.1, 11.4, SIDEWALK_Y, SIDEWALK_Y, sidewalkMaterial, sidewalkUvV);
+  // Sidewalks (skipped cleanly across grade-level crossings so asphalt stays 100% open)
+  buildRibbon(-11.4, -8.1, SIDEWALK_Y, SIDEWALK_Y, sidewalkMaterial, sidewalkUvV, true, suppressSide);
+  buildRibbon(8.1, 11.4, SIDEWALK_Y, SIDEWALK_Y, sidewalkMaterial, sidewalkUvV, true, suppressSide);
 
-  // Raised 3D painted black-and-white Indonesian road curbs
-  buildRibbon(-8.16, -7.8, SIDEWALK_Y + 0.03, SIDEWALK_Y + 0.03, curbMaterial, curbUvV);
-  buildRibbon(-7.8, -7.75, SIDEWALK_Y + 0.03, ROAD_DECK_Y - 0.01, curbMaterial, curbUvV);
-  buildRibbon(7.75, 7.8, ROAD_DECK_Y - 0.01, SIDEWALK_Y + 0.03, curbMaterial, curbUvV);
-  buildRibbon(7.8, 8.16, SIDEWALK_Y + 0.03, SIDEWALK_Y + 0.03, curbMaterial, curbUvV);
+  // Raised 3D painted black-and-white Indonesian road curbs (skipped cleanly across crossings)
+  buildRibbon(-8.16, -7.8, SIDEWALK_Y + 0.03, SIDEWALK_Y + 0.03, curbMaterial, curbUvV, true, suppressSide);
+  buildRibbon(-7.8, -7.75, SIDEWALK_Y + 0.03, ROAD_DECK_Y - 0.01, curbMaterial, curbUvV, true, suppressSide);
+  buildRibbon(7.75, 7.8, ROAD_DECK_Y - 0.01, SIDEWALK_Y + 0.03, curbMaterial, curbUvV, true, suppressSide);
+  buildRibbon(7.8, 8.16, SIDEWALK_Y + 0.03, SIDEWALK_Y + 0.03, curbMaterial, curbUvV, true, suppressSide);
 
   // Crisp main asphalt road deck (single source of truth = ROAD_DECK_Y)
   buildRibbon(-7.8, 7.8, ROAD_DECK_Y, ROAD_DECK_Y, roadMaterial, roadUvV);
 
-  // Solid concrete sub-base skirt beneath road deck & bridge
+  // Solid concrete sub-base skirt beneath road deck, flyover & bridge
   const underDeckMat = new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.9 });
-  buildRibbon(-11.4, 11.4, -0.35, -0.35, underDeckMat, sidewalkUvV);
+  buildRibbon(-11.4, 11.4, -0.35, -0.35, underDeckMat, sidewalkUvV, true, suppressSide);
 
   // --- 4. ICONIC RIAU BRIDGE (Jembatan Siak IV / Sungai Kampar) & AKAP GUARDRAILS ---
   const bridgeMat = new THREE.MeshStandardMaterial({ color: '#b4aca0', roughness: 0.8 });
@@ -615,15 +757,15 @@ export function buildWorld(
     }
   }
 
-  // Sleek steel W-beam highway guardrails along elevated AKAP stretches
+  // Sleek steel W-beam highway guardrails (NEVER across bridges, POIs, or overlapping road asphalt!)
   if (route.mode === 'akap') {
     const postGeo = new THREE.BoxGeometry(0.14, 0.95, 0.14);
     for (let i = 0; i < SAMPLE_COUNT; i += 6) {
       const u = i / SAMPLE_COUNT;
-      if (isOnBridge(u)) continue;
+      if (isOnBridge(u) || flyoverMask[i] || suppressSide[i] || suppressSide[(i + 6) % SAMPLE_COUNT]) continue;
       const nearPoi = route.pois.some((p) => {
         const d = Math.abs(p.u - u);
-        return d < 0.025 || d > 0.975;
+        return d < 0.05 || d > 0.95;
       });
       if (nearPoi) continue;
       const s = samples[i];
@@ -650,6 +792,59 @@ export function buildWorld(
         );
         post.rotation.y = s.yaw;
         rootGroup.add(post);
+      }
+    }
+  }
+
+  // --- REAL 3D FLYOVER BOX-GIRDER PARAPETS, REFLECTORS & PIERS (NEVER blocking lower road!) ---
+  const flyoverConcreteMat = new THREE.MeshStandardMaterial({ color: '#c4bfb5', roughness: 0.78 });
+  const flyoverStripeMat = new THREE.MeshBasicMaterial({ color: '#f59e0b' });
+  const flyoverPierGeo = new THREE.CylinderGeometry(0.95, 1.12, 16, 12);
+  for (let i = 0; i < SAMPLE_COUNT; i += 2) {
+    if (!flyoverMask[i]) continue;
+    const s = samples[i];
+    const nextS = samples[(i + 2) % SAMPLE_COUNT];
+    const segLen = Math.hypot(nextS.point.x - s.point.x, nextS.point.z - s.point.z) + 0.32;
+    const midPt = s.point.clone().lerp(nextS.point, 0.5);
+    const pitch = -Math.atan(s.slope);
+    // Box-girder soffit beam beneath deck
+    const girder = new THREE.Mesh(new THREE.BoxGeometry(17.8, 0.95, segLen), flyoverConcreteMat);
+    girder.position.set(midPt.x, midPt.y - 0.65, midPt.z);
+    girder.rotation.order = 'YXZ';
+    girder.rotation.set(pitch, s.yaw, 0);
+    rootGroup.add(girder);
+    // Jersey concrete parapets + amber chevron rail
+    for (const sideMul of [-1, 1]) {
+      const rx = midPt.x + s.right.x * sideMul * 9.15;
+      const rz = midPt.z + s.right.z * sideMul * 9.15;
+      const parapet = new THREE.Mesh(new THREE.BoxGeometry(0.55, 1.15, segLen), flyoverConcreteMat);
+      parapet.position.set(rx, midPt.y + 0.55, rz);
+      parapet.rotation.order = 'YXZ';
+      parapet.rotation.set(pitch, s.yaw, 0);
+      rootGroup.add(parapet);
+      if (i % 6 === 0) {
+        const ref = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.16, 1.2), flyoverStripeMat);
+        ref.position.set(rx, midPt.y + 1.12, rz);
+        ref.rotation.order = 'YXZ';
+        ref.rotation.set(pitch, s.yaw, 0);
+        rootGroup.add(ref);
+      }
+    }
+    // Piers placed cleanly on center OR straddling portal bent if above lower road
+    if (i % 14 === 0 && flyoverLift[i] > 2.2) {
+      if (isClearOfLowerRoad(s.point.x, s.point.z, i, 12.2)) {
+        const pier = new THREE.Mesh(flyoverPierGeo, flyoverConcreteMat);
+        pier.position.set(s.point.x, s.point.y - 8.8, s.point.z);
+        rootGroup.add(pier);
+      } else {
+        for (const sideMul of [-1, 1]) {
+          const px = s.point.x + s.right.x * sideMul * 12.6;
+          const pz = s.point.z + s.right.z * sideMul * 12.6;
+          if (!isClearOfLowerRoad(px, pz, i, 9.2)) continue;
+          const pier = new THREE.Mesh(flyoverPierGeo, flyoverConcreteMat);
+          pier.position.set(px, s.point.y - 8.8, pz);
+          rootGroup.add(pier);
+        }
       }
     }
   }
@@ -749,7 +944,7 @@ export function buildWorld(
     const s = samples[i];
     const nearPoi = route.pois.some((p) => {
       const d = Math.abs(p.u - u);
-      return d < 0.025 || d > 0.975;
+      return d < 0.05 || d > 0.95;
     });
 
     for (const sideMul of [-1, 1]) {
@@ -840,12 +1035,13 @@ export function buildWorld(
     if (isOnBridge(u)) continue;
     const nearPoi = route.pois.some((p) => {
       const d = Math.abs(p.u - u);
-      return d < 0.03 || d > 0.97;
+      return d < 0.06 || d > 0.94;
     });
     if (nearPoi) continue;
 
     const s = samples[i];
     const sideMul: 1 | -1 = (Math.floor(i / branchStep) % 2 === 0) ? 1 : -1;
+    if (flyoverMask[i] || suppressSide[i]) continue;
     const isAlley = (Math.floor(i / branchStep) % 3 === 1);
     const branchW = isAlley ? 3.8 : 7.0;
     const branchLen = isAlley ? 34 + (i % 14) : 48 + (i % 22);
@@ -1199,7 +1395,7 @@ export function buildWorld(
       if (isOnBridge(uTry)) continue;
       const nearPoi = route.pois.some((p) => {
         const d = Math.abs(p.u - uTry);
-        return d < 0.025 || d > 0.975;
+        return d < 0.05 || d > 0.95;
       });
       if (nearPoi) continue;
       const s = sampleAt(uTry);
@@ -1225,7 +1421,7 @@ export function buildWorld(
   // Background tropical oil-palm & forest belt (authentic Riau silhouette!)
   for (let i = 0; i < 96; i++) {
     const a = (i / 96) * Math.PI * 2;
-    const rad = 285 + ((i * 53) % 520);
+    const rad = 285 + ((i * 53) % 120);
     const tx = Math.cos(a) * rad;
     const tz = Math.sin(a) * rad;
     if (findClosest(tx, tz).distSq < 900) continue;
@@ -1414,22 +1610,7 @@ export function buildWorld(
   });
 
   const pois: PoiNode[] = route.pois.map((poi, idx) => {
-    // Geser halte sepanjang rute sampai seluruh tapaknya tidak menimpa ruas jalan lain
-    const clearAt = (u: number) => {
-      const c = sampleAt(u);
-      for (const off of [10.6, 14, 19]) {
-        for (const along of [-8, 0, 8]) {
-          const p = c.point.clone().addScaledVector(c.right, off).addScaledVector(c.tangent, along);
-          if (findClosest(p.x, p.z).distSq < 90) return false;
-        }
-      }
-      return true;
-    };
-    let poiU = poi.u;
-    for (let k = 1; k <= 60 && !clearAt(poiU); k++) {
-      poiU = (poi.u + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * 0.004 + 1) % 1;
-    }
-    const s = sampleAt(poiU);
+    const s = sampleAt(poi.u);
     const shelterPos = s.point.clone().addScaledVector(s.right, 10.6);
     const stopPos = s.point.clone().addScaledVector(s.right, 4.3);
 
@@ -1585,7 +1766,7 @@ export function buildWorld(
       kind: poi.kind,
       lineCode: poi.lineCode,
       subtitle: poi.subtitle,
-      u: poiU,
+      u: poi.u,
       stopPos,
       shelterPos,
       tangent: s.tangent.clone(),
@@ -1650,6 +1831,165 @@ export function buildWorld(
     };
   });
 
+  // --- REAL 3D GERBANG TOL (JALAN TOL TRANS-SUMATERA RIAU) ---
+  const createTollSignTexture = (title: string, subtitle: string): THREE.CanvasTexture => {
+    const cv = document.createElement('canvas');
+    cv.width = 512;
+    cv.height = 128;
+    const cx = cv.getContext('2d')!;
+    cx.fillStyle = '#065f46';
+    cx.fillRect(0, 0, cv.width, cv.height);
+    cx.strokeStyle = '#fbbf24';
+    cx.lineWidth = 6;
+    cx.strokeRect(4, 4, cv.width - 8, cv.height - 8);
+    cx.fillStyle = '#fbbf24';
+    cx.fillRect(18, 22, 92, 84);
+    cx.fillStyle = '#0f172a';
+    cx.font = 'bold 28px sans-serif';
+    cx.textAlign = 'center';
+    cx.fillText('e-Toll', 64, 62);
+    cx.font = 'bold 16px sans-serif';
+    cx.fillText('GTO', 64, 88);
+    cx.fillStyle = '#ffffff';
+    cx.textAlign = 'left';
+    cx.font = 'bold 30px sans-serif';
+    cx.fillText(title, 128, 58);
+    cx.fillStyle = '#d1fae5';
+    cx.font = '600 20px sans-serif';
+    cx.fillText(subtitle, 128, 92);
+    const texC = new THREE.CanvasTexture(cv);
+    texC.colorSpace = THREE.SRGBColorSpace;
+    return texC;
+  };
+
+  const tollGates: TollGateNode[] = [];
+  const tollGreenMat = new THREE.MeshStandardMaterial({ color: '#065f46', roughness: 0.45, metalness: 0.25 });
+  const tollRoofTrimMat = new THREE.MeshStandardMaterial({ color: '#f59e0b', roughness: 0.4, metalness: 0.35 });
+  const tollConcreteMat = new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.78 });
+  const boothGlassMat = new THREE.MeshStandardMaterial({ color: '#7dd3fc', roughness: 0.2, metalness: 0.3, transparent: true, opacity: 0.65 });
+  const barrierWhiteMat = new THREE.MeshBasicMaterial({ color: '#f8fafc' });
+  const barrierRedMat = new THREE.MeshBasicMaterial({ color: '#ef4444' });
+
+  const tollSpecs =
+    route.mode === 'akap'
+      ? [
+          { u: 0.28, name: 'GT Pekanbaru', feeRp: 35000 },
+          { u: 0.74, name: 'GT Tol Trans-Sumatera', feeRp: 35000 },
+        ]
+      : [{ u: 0.54, name: 'GT Akses Tol Pekanbaru', feeRp: 12000 }];
+
+  for (const specT of tollSpecs) {
+    // Nudge cleanly away from bridges, flyovers, traffic lights, and POIs
+    let chosenU = specT.u;
+    for (let step = 0; step < 30; step++) {
+      const candidate = (specT.u + (step % 2 === 0 ? step * 0.008 : -step * 0.008) + 1) % 1;
+      const idxC = Math.floor(candidate * SAMPLE_COUNT) % SAMPLE_COUNT;
+      if (isOnBridge(candidate) || flyoverMask[idxC] || suppressSide[idxC]) continue;
+      const nearPoi = route.pois.some((p) => Math.min(Math.abs(p.u - candidate), 1 - Math.abs(p.u - candidate)) < 0.06);
+      const nearLight = lightUs.some((lu) => Math.min(Math.abs(lu - candidate), 1 - Math.abs(lu - candidate)) < 0.05);
+      if (!nearPoi && !nearLight) {
+        chosenU = candidate;
+        break;
+      }
+    }
+
+    const s = sampleAt(chosenU);
+    const tg = new THREE.Group();
+    tg.position.copy(s.point);
+    tg.rotation.order = 'YXZ';
+    tg.rotation.set(0, s.yaw, 0);
+
+    // Wide emerald toll canopy spanning both drivable bus lanes with high clearance (6.6m)
+    const canopy = new THREE.Mesh(new THREE.BoxGeometry(20.6, 1.35, 7.6), tollGreenMat);
+    canopy.position.set(0, 7.1, 0);
+    tg.add(canopy);
+    const trimFront = new THREE.Mesh(new THREE.BoxGeometry(20.8, 0.24, 0.25), tollRoofTrimMat);
+    trimFront.position.set(0, 6.45, -3.82);
+    const trimBack = trimFront.clone();
+    trimBack.position.z = 3.82;
+    tg.add(trimFront, trimBack);
+
+    // Front & rear crisp e-Toll signage boards
+    const signTex = createTollSignTexture(specT.name, `Tarif Bus: Rp ${(specT.feeRp / 1000).toFixed(0)}.000 · Tempel Kartu`);
+    const signMat = new THREE.MeshBasicMaterial({ map: signTex });
+    const signF = new THREE.Mesh(new THREE.PlaneGeometry(11.6, 2.2), signMat);
+    signF.position.set(0, 7.35, -3.84);
+    signF.rotation.y = Math.PI;
+    const signB = new THREE.Mesh(new THREE.PlaneGeometry(11.6, 2.2), signMat);
+    signB.position.set(0, 7.35, 3.84);
+    tg.add(signF, signB);
+
+    // Outer canopy columns & glass toll booths (kept strictly OUTSIDE road lanes so bus never clips!)
+    for (const sx of [-9.0, 9.0]) {
+      const col = new THREE.Mesh(new THREE.BoxGeometry(1.1, 6.8, 1.2), tollConcreteMat);
+      col.position.set(sx, 3.4, 0);
+      tg.add(col);
+      const booth = new THREE.Mesh(new THREE.BoxGeometry(1.6, 2.9, 3.4), tollConcreteMat);
+      booth.position.set(sx + Math.sign(sx) * 0.45, 1.45, 0);
+      tg.add(booth);
+      const glass = new THREE.Mesh(new THREE.BoxGeometry(1.72, 1.1, 2.6), boothGlassMat);
+      glass.position.set(sx + Math.sign(sx) * 0.45, 2.0, 0);
+      tg.add(glass);
+    }
+
+    // Slim center median island dividing left/right toll lanes
+    const island = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.55, 6.8), tollConcreteMat);
+    island.position.set(0, 0.27, 0);
+    tg.add(island);
+    const centerPillar = new THREE.Mesh(new THREE.BoxGeometry(0.45, 6.5, 0.45), tollConcreteMat);
+    centerPillar.position.set(0, 3.25, 0);
+    tg.add(centerPillar);
+
+    // Lane indicator lamps (red -> green when bus approaches)
+    const lampL = new THREE.MeshBasicMaterial({ color: '#ef4444' });
+    const lampR = new THREE.MeshBasicMaterial({ color: '#ef4444' });
+    const lBox = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.45, 0.2), lampL);
+    lBox.position.set(-4.0, 6.1, -3.84);
+    const rBox = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.45, 0.2), lampR);
+    rBox.position.set(4.0, 6.1, -3.84);
+    const lBoxB = lBox.clone();
+    lBoxB.position.z = 3.84;
+    const rBoxB = rBox.clone();
+    rBoxB.position.z = 3.84;
+    tg.add(lBox, rBox, lBoxB, rBoxB);
+
+    // Animated red/white striped barrier arms (palang pintu tol)
+    const makeBarrierArm = (pivotX: number, dirX: number) => {
+      const pivot = new THREE.Group();
+      pivot.position.set(pivotX, 1.15, 0);
+      for (let seg = 0; seg < 6; seg++) {
+        const piece = new THREE.Mesh(
+          new THREE.BoxGeometry(0.85, 0.14, 0.12),
+          seg % 2 === 0 ? barrierRedMat : barrierWhiteMat,
+        );
+        piece.position.set(dirX * (0.45 + seg * 0.85), 0, 0);
+        pivot.add(piece);
+      }
+      tg.add(pivot);
+      return pivot;
+    };
+    const armLeft = makeBarrierArm(-0.45, -1);
+    const armRight = makeBarrierArm(0.45, 1);
+
+    rootGroup.add(tg);
+    registerStream(tg, s.point.x, s.point.z, 340);
+    tollGates.push({
+      u: chosenU,
+      name: specT.name,
+      feeRp: specT.feeRp,
+      group: tg,
+      armLeft,
+      armRight,
+      lampL,
+      lampR,
+      worldPos: s.point.clone(),
+      tangent: s.tangent.clone(),
+      openRatio: 0,
+      lastFrontDist: 0,
+      paidCooldown: 0,
+    });
+  }
+
   return {
     route,
     rootGroup,
@@ -1665,6 +2005,7 @@ export function buildWorld(
     facadeMaterials,
     pois,
     lights,
+    tollGates,
     colliders,
     roadBranches,
     landmarks,
@@ -1675,8 +2016,8 @@ export function buildWorld(
     findClosest,
     getTerrainY,
     isOnBridge,
+    isOnFlyover,
     updateStreaming(playerX: number, playerZ: number) {
-      skyDome.position.set(playerX, 0, playerZ); // langit ikut bus di peta yang lebih luas
       for (let i = 0; i < streamItems.length; i++) {
         const it = streamItems[i];
         const dx = it.x - playerX;

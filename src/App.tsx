@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CeklokModal } from './components/CeklokModal';
+import { DriverRoomModal } from './components/DriverRoomModal';
 import { GarageModal } from './components/GarageModal';
 import { GpsMapModal } from './components/GpsMapModal';
 import { HUD } from './components/HUD';
+import { MiniGameModal } from './components/MiniGameModal';
+import { MissionModal } from './components/MissionModal';
 import { PauseModal } from './components/PauseModal';
 import { OfflineIndicator } from './components/PWAInstall';
 import { TitleScreen } from './components/TitleScreen';
 import { TrayekEropaEngine } from './game/engine';
+import { buildDailyPiket } from './game/piket';
 import { createDefaultSave } from './game/storage';
 import type { GameMode, GpsMapData, HudSnapshot, MissionMode, SaveData, TimePreset, WeatherType } from './game/types';
 
@@ -21,7 +26,16 @@ export default function App() {
   const [hud, setHud] = useState<HudSnapshot | null>(null);
   const [save, setSave] = useState<SaveData>(() => createDefaultSave());
   const [mapOpen, setMapOpen] = useState(false);
+  const [roomOpen, setRoomOpen] = useState(false);
+  const [miniGameOpen, setMiniGameOpen] = useState(false);
+  const [missionsOpen, setMissionsOpen] = useState(false);
+  const [ceklokMode, setCeklokMode] = useState<null | 'in' | 'out'>(null);
   const [mapData, setMapData] = useState<GpsMapData | null>(null);
+
+  const dailyPiket = useMemo(
+    () => buildDailyPiket(save.shiftDay, save.level, save.lastPiketRouteId),
+    [save.shiftDay, save.level, save.lastPiketRouteId],
+  );
 
   useEffect(() => {
     const el = mountRef.current;
@@ -64,7 +78,10 @@ export default function App() {
   }, [mapOpen, mode, refreshMapData]);
 
   const openMode = useCallback((next: GameMode, mission?: MissionMode, routeId?: string) => {
-    if (next !== 'playing') setMapOpen(false);
+    if (next !== 'playing') {
+      setMapOpen(false);
+      setCeklokMode(null);
+    }
     setMode((cur) => {
       if (next === 'garage' && cur !== 'garage') {
         prevModeRef.current = cur;
@@ -73,6 +90,14 @@ export default function App() {
     });
     if (next === 'playing') engineRef.current?.startPlaying(mission, routeId);
     else engineRef.current?.setMode(next);
+  }, []);
+
+  const handleStartCommute = useCallback(() => {
+    setMapOpen(false);
+    setRoomOpen(false);
+    setCeklokMode(null);
+    setMode('playing');
+    engineRef.current?.startCommuteToPool();
   }, []);
 
   const handleCycleTime = useCallback(() => {
@@ -108,6 +133,22 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (missionsOpen) {
+          setMissionsOpen(false);
+          return;
+        }
+        if (ceklokMode) {
+          setCeklokMode(null);
+          return;
+        }
+        if (miniGameOpen) {
+          setMiniGameOpen(false);
+          return;
+        }
+        if (roomOpen) {
+          setRoomOpen(false);
+          return;
+        }
         if (mapOpen) {
           closeMap();
           return;
@@ -124,20 +165,25 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [mode, mapOpen, openMode, openMap, closeMap]);
+  }, [mode, mapOpen, roomOpen, miniGameOpen, ceklokMode, missionsOpen, openMode, openMap, closeMap]);
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#0b1118]">
       {/* Isolated full-viewport WebGL Canvas Mount */}
       <div ref={mountRef} className="fixed inset-0 h-full w-full" />
 
-      {/* Title Overlay */}
+      {/* Title Overlay (Home / Berangkat Kerja) */}
       {mode === 'title' && (
         <TitleScreen
           save={save}
+          piket={dailyPiket}
+          claimableMissions={hud?.claimableMissions ?? 0}
           gamepadConnected={!!hud?.gamepadConnected}
+          onStartCommute={handleStartCommute}
           onStart={(mission, routeId) => openMode('playing', mission, routeId)}
           onOpenGarage={() => openMode('garage')}
+          onOpenRoom={() => setRoomOpen(true)}
+          onOpenMissions={() => setMissionsOpen(true)}
         />
       )}
 
@@ -171,6 +217,11 @@ export default function App() {
           onToggleMute={() => engineRef.current?.toggleMute()}
           onOpenMap={openMap}
           onOpenGarage={() => openMode('garage')}
+          onOpenRoom={() => setRoomOpen(true)}
+          onOpenMiniGame={() => setMiniGameOpen(true)}
+          onOpenMissions={() => setMissionsOpen(true)}
+          onOpenCeklokIn={() => setCeklokMode('in')}
+          onOpenCeklokOut={() => setCeklokMode('out')}
           onOpenPause={() => openMode('paused')}
           onResetRoad={() => engineRef.current?.resetBusOnRoad()}
           onToggleStarter={() => engineRef.current?.toggleEngineStarter()}
@@ -201,6 +252,59 @@ export default function App() {
             refreshMapData();
           }}
           onClose={closeMap}
+        />
+      )}
+
+      {/* Kantor Pool Ceklok In / Slip Gaji Modal */}
+      {mode === 'playing' && ceklokMode && hud && (
+        <CeklokModal
+          mode={ceklokMode}
+          piket={dailyPiket}
+          hud={hud}
+          driverName={save.driverName || 'Sopir Riau'}
+          onConfirmIn={() => {
+            engineRef.current?.ceklokInToday();
+            setCeklokMode(null);
+          }}
+          onConfirmOut={() => {
+            engineRef.current?.completeShiftAndNextDay();
+            setCeklokMode(null);
+          }}
+          onClose={() => setCeklokMode(null)}
+        />
+      )}
+
+      {/* Warung-style HP Misi & Rating PO Modal */}
+      {(mode === 'playing' || mode === 'title') && missionsOpen && hud && (
+        <MissionModal
+          save={save}
+          hud={hud}
+          onClaim={(id) => engineRef.current?.claimMission(id) ?? { ok: false, message: 'Belum siap' }}
+          onClose={() => setMissionsOpen(false)}
+        />
+      )}
+
+      {/* Customizable Driver Room (Mes PO) inspired by KRL War */}
+      {(mode === 'playing' || mode === 'title') && roomOpen && hud && (
+        <DriverRoomModal
+          hud={hud}
+          save={save}
+          onBuyItem={(id) => engineRef.current?.buyRoomItem(id) ?? { ok: false, message: 'Belum siap' }}
+          onActivity={(a) => engineRef.current?.useRoomActivity(a) ?? { ok: false, message: 'Belum siap' }}
+          onOpenMiniGame={() => {
+            setRoomOpen(false);
+            setMiniGameOpen(true);
+          }}
+          onClose={() => setRoomOpen(false)}
+        />
+      )}
+
+      {/* Short Crew Mini-Games (Kembalian Tiket & Cek Angin) */}
+      {(mode === 'playing' || mode === 'title') && miniGameOpen && hud && (
+        <MiniGameModal
+          missionMode={hud.missionMode}
+          onReward={(rp, xp, relief, label) => engineRef.current?.rewardMiniGame(rp, xp, relief, label)}
+          onClose={() => setMiniGameOpen(false)}
         />
       )}
 

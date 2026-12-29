@@ -131,6 +131,19 @@ export interface SaveData {
   busFuel: Record<string, number>;
   busHealth: Record<string, BusHealthState>;
   driverEnergy: number; // 0..100
+  driverStress: number; // 0..100 (Burnout meter)
+  roomItems: string[]; // owned Driver Room upgrades & decor
+  shiftDay: number; // Hari Kerja ke-N
+  totalShiftsDone: number;
+  lastPiketRouteId: string;
+  driverName: string;
+  poRating: number; // 1.0..5.0 Warung-style customer satisfaction rating
+  dailyStopsServed: number;
+  dailyPaxServed: number;
+  dailyEarnings: number;
+  claimedStoryIds: string[];
+  claimedDailyIds: string[];
+  lastMissionDay: number;
   totalKm: number;
   totalPassengers: number;
   totalTrips: number;
@@ -177,6 +190,22 @@ export interface HudSnapshot {
   nearestRepairBearingRad: number;
   nearestRepairName: string;
   driverEnergy: number;
+  driverStress: number;
+  shiftDay: number;
+  shiftStage: ShiftStage;
+  piketStopsDone: number;
+  piketStopsGoal: number;
+  piketRouteId: string;
+  piketRouteTitle: string;
+  piketRouteRegion: string;
+  piketRouteMode: MissionMode;
+  ceklokTime: string;
+  npcBusCount: number;
+  nearbyNpcName: string;
+  poRating: number;
+  claimableMissions: number;
+  activeMissionTitle: string;
+  activeMissionProgress: string;
   passengers: number;
   capacity: number;
   money: number;
@@ -531,6 +560,126 @@ export const ACHIEVEMENT_LIST: Omit<Achievement, 'unlocked'>[] = [
   { id: 'fleet_3', title: 'Juragan Bus Riau', description: 'Miliki minimal 3 armada bus di pool.' },
   { id: 'pax_50', title: 'Favorit Warga', description: 'Layani total 50 penumpang.' },
 ];
+
+export type RoomItemId = 'springbed' | 'ac_room' | 'smart_tv' | 'coffee_bar' | 'miniature' | 'poster_riau';
+
+export interface RoomItemDef {
+  id: RoomItemId;
+  name: string;
+  desc: string;
+  cost: number;
+  effectLabel: string;
+}
+
+export const ROOM_ITEMS: RoomItemDef[] = [
+  {
+    id: 'coffee_bar',
+    name: 'Termos & Kopi O Riau',
+    desc: 'Seduh kopi panas kapan saja saat istirahat di mes.',
+    cost: 120000,
+    effectLabel: 'Ngopi Gratis · −35% Stres',
+  },
+  {
+    id: 'springbed',
+    name: 'Springbed Nyaman',
+    desc: 'Ganti kasur busa lama agar tidur lebih nyenyak.',
+    cost: 380000,
+    effectLabel: 'Pulih Energi +100% Cepat',
+  },
+  {
+    id: 'ac_room',
+    name: 'AC Inverter Dingin',
+    desc: 'Udara sejuk melawan gerah Pekanbaru.',
+    cost: 540000,
+    effectLabel: '−100% Stres Saat Tidur',
+  },
+  {
+    id: 'smart_tv',
+    name: 'TV Smart & Speaker',
+    desc: 'Hiburan film & lagu Melayu saat lepas dinas.',
+    cost: 460000,
+    effectLabel: 'Buka Santai TV (−45% Stres)',
+  },
+  {
+    id: 'poster_riau',
+    name: 'Peta & Poster Lintas',
+    desc: 'Pajangan rute Pekanbaru–Dumai–Kampar di dinding.',
+    cost: 85000,
+    effectLabel: 'Dekorasi Mes PO',
+  },
+  {
+    id: 'miniature',
+    name: 'Miniatur Bus AKAP',
+    desc: 'Koleksi miniatur skala 1:43 di meja kayu sopir.',
+    cost: 165000,
+    effectLabel: 'Koleksi Meja Sopir',
+  },
+];
+
+export type ShiftStage = 'home' | 'commute' | 'duty' | 'done';
+
+export interface NpcColleague {
+  id: string;
+  driverName: string;
+  poName: string;
+  lineCode: string;
+  routeTitle: string;
+  liveryHex: number;
+  accentHex: string;
+}
+
+export interface DailyPiketInfo {
+  day: number;
+  routeId: string;
+  routeTitle: string;
+  routeRegion: string;
+  routeSubtitle: string;
+  mode: MissionMode;
+  realKm: number;
+  stopsGoal: number;
+  baseSalaryRp: number;
+  shiftStartHour: number;
+  shiftLabel: string;
+  colleagues: NpcColleague[];
+}
+
+export type MissionKind = 'story' | 'daily';
+
+export type MissionMetric =
+  | 'dailyEarnings'
+  | 'dailyStopsServed'
+  | 'dailyPaxServed'
+  | 'totalShiftsDone'
+  | 'totalPassengers'
+  | 'ownedBuses'
+  | 'roomItems'
+  | 'poRating'
+  | 'safetyScore'
+  | 'bodyHealth';
+
+export interface MissionDef {
+  id: string;
+  kind: MissionKind;
+  sender: string;
+  senderRole: string;
+  title: string;
+  message: string;
+  metric: MissionMetric;
+  target: number;
+  unitLabel: string;
+  rewardRp: number;
+  rewardXp: number;
+  rewardRating: number;
+  accentColor: string;
+}
+
+export interface MissionProgressView extends MissionDef {
+  current: number;
+  pct: number;
+  completed: boolean;
+  claimed: boolean;
+  claimable: boolean;
+}
 
 export function formatRp(amount: number): string {
   const n = Math.round(amount);
