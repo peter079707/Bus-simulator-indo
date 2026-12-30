@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { BusModState, BusSpec } from './types';
 import { createLedSignTexture, updateLedSignCanvas } from './textures';
 import { createItashaWrapTexture } from './catalogAssets';
+import { createHeadlightBeamGeometry, createHeadlightBeamMaterial } from './volumetrics';
 
 export interface BusWheel {
   pivot: THREE.Group;
@@ -33,6 +34,9 @@ export interface BuiltBus {
   spotLeft: THREE.SpotLight;
   spotRight: THREE.SpotLight;
   spotTarget: THREE.Object3D;
+  beamLeft: THREE.Mesh;
+  beamRight: THREE.Mesh;
+  beamMaterial: THREE.ShaderMaterial;
   cabinLight: THREE.PointLight;
   airBrakeLever: THREE.Group;
   retarderLever: THREE.Group;
@@ -688,6 +692,21 @@ export function buildBusModel(
   spotRight.position.set(-0.85, 1.0, frontZ + 0.15);
   spotRight.target = spotTarget;
   if (includeSpotlights) root.add(spotLeft, spotRight);
+
+  // Dual soft-edge additive volumetric headlight cones (driven by engine.ts)
+  const beamGeo = createHeadlightBeamGeometry(26, 3.8, 0.22);
+  const beamMaterial = createHeadlightBeamMaterial();
+  const beamLeft = new THREE.Mesh(beamGeo, beamMaterial);
+  beamLeft.position.set(W * 0.35, 0.92, frontZ + 0.16);
+  beamLeft.rotation.x = 0.065;
+  beamLeft.renderOrder = 3;
+  beamLeft.visible = false;
+  const beamRight = new THREE.Mesh(beamGeo, beamMaterial);
+  beamRight.position.set(-W * 0.35, 0.92, frontZ + 0.16);
+  beamRight.rotation.x = 0.065;
+  beamRight.renderOrder = 3;
+  beamRight.visible = false;
+  if (includeSpotlights) extGroup.add(beamLeft, beamRight);
 
   // --- 6. DETAILED EURO/BUSSID COCKPIT INTERIOR + TABLET + LEVERS + 3 PEDALS ---
   const softDashMat = new THREE.MeshStandardMaterial({ color: '#1b2330', roughness: 0.78, metalness: 0.08 });
@@ -1536,6 +1555,9 @@ export function buildBusModel(
     spotLeft,
     spotRight,
     spotTarget,
+    beamLeft,
+    beamRight,
+    beamMaterial,
     cabinLight,
     airBrakeLever,
     retarderLever,
@@ -1576,6 +1598,8 @@ export function buildBusModel(
       clusterTex.dispose();
       tabletTex.dispose();
       tvTex.dispose();
+      beamGeo.dispose();
+      beamMaterial.dispose();
       itashaTex?.dispose();
     },
   };

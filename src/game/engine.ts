@@ -6,6 +6,7 @@ import { evaluateMissions, getRatingFareMultiplier } from './missions';
 import { NavVoiceAssistant } from './navVoice';
 import { fetchOsrmRiauRoute, getFallbackRoute, getGeoAtU, getStreetNameAtU, resolveRouteDef } from './osrm';
 import { buildDailyPiket } from './piket';
+import { createPostProcessingPipeline, type PostProcessingPipeline } from './postProcessing';
 import { clearSaveData, loadSaveData, persistSaveData } from './storage';
 import { createProceduralTextures, type ProceduralTexturePack } from './textures';
 import { TRAFFIC_VEHICLE_CATALOG, buildCatalogNpc } from './catalogAssets';
@@ -208,6 +209,8 @@ export class TrayekEropaEngine {
   private camera: THREE.PerspectiveCamera;
   private mirrorCam: THREE.PerspectiveCamera;
   private mirrorRT: THREE.WebGLRenderTarget | null = null;
+  private postFx: PostProcessingPipeline | null = null;
+  private lastAtmosphereFactor = 0;
   private tex: ProceduralTexturePack;
   private world: BuiltWorld;
   private audio: BusAudioEngine;
@@ -463,6 +466,13 @@ export class TrayekEropaEngine {
         magFilter: THREE.LinearFilter,
         format: THREE.RGBAFormat,
       });
+      this.postFx = createPostProcessingPipeline(
+        this.renderer,
+        this.scene,
+        this.camera,
+        container.clientWidth || window.innerWidth,
+        container.clientHeight || window.innerHeight,
+      );
     }
 
     this.hemiLight = new THREE.HemisphereLight('#b8d9f8', '#526846', 0.85);
@@ -489,7 +499,7 @@ export class TrayekEropaEngine {
     this.tex = createProceduralTextures(maxAniso);
 
     // Load immediate Riau fallback route first (zero blank screen), then upgrade to live OSRM!
-    this.world = buildWorld(this.scene, this.tex, getFallbackRoute(this.activeRouteId));
+    this.world = buildWorld(this.scene, this.tex, getFallbackRoute(this.activeRouteId), this.isSoftwareGl);
     void this.loadLiveOsrmRoute(this.activeRouteId);
 
     // Rain particles
@@ -562,7 +572,7 @@ export class TrayekEropaEngine {
       const savedLat = THREE.MathUtils.clamp(prevClosest.lateral, -6.5, 6.5);
 
       this.world.dispose();
-      this.world = buildWorld(this.scene, this.tex, live);
+      this.world = buildWorld(this.scene, this.tex, live, this.isSoftwareGl);
       this.clearMovingPassengers();
 
       if (keepProgress) {
@@ -589,7 +599,7 @@ export class TrayekEropaEngine {
     this.save.preferences.routeId = def.id;
     persistSaveData(this.save);
     this.world.dispose();
-    this.world = buildWorld(this.scene, this.tex, getFallbackRoute(def.id));
+    this.world = buildWorld(this.scene, this.tex, getFallbackRoute(def.id), this.isSoftwareGl);
     this.clearMovingPassengers();
     this.nextPoiIdx = 1;
     this.doorsOpen = false;
@@ -1709,6 +1719,31 @@ export class TrayekEropaEngine {
     this.spawnBus(busId);
   }
 
+  private get isUnlimitedMoney(): boolean {
+    return this.save.cheatUnlimitedMoney === true;
+  }
+
+  private chargeMoney(amount: number): void {
+    if (this.isUnlimitedMoney || amount <= 0) return;
+    this.save.money -= amount;
+  }
+
+  public toggleUnlimitedMoneyCheat(): boolean {
+    const next = !this.isUnlimitedMoney;
+    this.save.cheatUnlimitedMoney = next;
+    persistSaveData(this.save);
+    this.onSaveChange({ ...this.save });
+    this.emitHud();
+    if (next) {
+      this.audio.playFareChime();
+      this.toast('CHEAT AKTIF (7797): Uang Unlimited (Rp ∞)! Tekan 7797 lagi untuk matikan', 'success');
+    } else {
+      this.audio.playDoorChime(false);
+      this.toast(`CHEAT NONAKTIF (7797): Saldo kembali ${formatRp(this.save.money)}`, 'info');
+    }
+    return next;
+  }
+
   public selectOrBuyBus(busId: string): { ok: boolean; message: string } {
     const spec = this.getSpecById(busId);
     if (this.save.ownedBusIds.includes(busId)) {
@@ -1719,11 +1754,11 @@ export class TrayekEropaEngine {
       this.toast(`${spec.name} (${spec.defaultTransmission === 'manual' ? 'Manual' : 'Matik'}) dipilih`, 'success');
       return { ok: true, message: `${spec.name} siap jalan` };
     }
-    if (this.save.money < spec.price) {
+    if (!this.isUnlimitedMoney && this.save.money < spec.price) {
       this.audio.playFineAlert();
       return { ok: false, message: `Kurang ${formatRp(spec.price - this.save.money)}` };
     }
-    this.save.money -= spec.price;
+    this.chargeMoney(spec.price);
     this.save.ownedBusIds.push(busId);
     this.save.activeBusId = busId;
     this.save.busFuel[busId] = spec.fuelCapacity;
@@ -1742,13 +1777,13 @@ export class TrayekEropaEngine {
       this.audio.playFineAlert();
       return { ok: false, message: 'Beli armada ini terlebih dahulu sebelum modifikasi' };
     }
-    if (cost > 0 && this.save.money < cost) {
+    if (!this.isUnlimitedMoney && cost > 0 && this.save.money < cost) {
       this.audio.playFineAlert();
       return { ok: false, message: `Saldo kurang ${formatRp(cost - this.save.money)}` };
     }
     const cur = this.getBusMods(busId);
     const next: BusModState = { ...cur, ...patch };
-    this.save.money -= cost;
+    this.chargeMoney(cost);
     this.save.busMods[busId] = next;
     if (this.bus && this.bus.spec.id === busId) {
       this.bus.applyMods(next);
@@ -1830,7 +1865,7 @@ export class TrayekEropaEngine {
     }
     const pricePerUnit = spec.fuelType === 'electric' ? 2200 : 4200;
     const cost = Math.ceil(missing * pricePerUnit);
-    if (this.save.money < cost) {
+    if (!this.isUnlimitedMoney && this.save.money < cost) {
       // Prevent soft-lock when tank is empty and balance is low
       if (cur < spec.fuelCapacity * 0.12) {
         const emergency = spec.fuelCapacity * 0.25;
@@ -1844,7 +1879,7 @@ export class TrayekEropaEngine {
       this.toast(`Butuh ${formatRp(cost)} untuk isi penuh`, 'warning');
       return;
     }
-    this.save.money -= cost;
+    this.chargeMoney(cost);
     this.save.busFuel[spec.id] = spec.fuelCapacity;
     this.speed = 0;
     this.advanceActivePoiIfAt('spbu');
@@ -1852,7 +1887,7 @@ export class TrayekEropaEngine {
     this.onSaveChange({ ...this.save });
     this.audio.playFareChime();
     this.emitHud();
-    this.toast(`BBM / Daya 100% (−${formatRp(cost)})`, 'success');
+    this.toast(this.isUnlimitedMoney ? 'BBM / Daya 100% (Gratis · Rp ∞)' : `BBM / Daya 100% (−${formatRp(cost)})`, 'success');
   }
 
   public repairActiveBus(): void {
@@ -1863,11 +1898,11 @@ export class TrayekEropaEngine {
       return;
     }
     const cost = Math.ceil(damageTotal * 3500);
-    if (this.save.money < cost) {
+    if (!this.isUnlimitedMoney && this.save.money < cost) {
       this.toast(`Butuh ${formatRp(cost)} untuk servis`, 'warning');
       return;
     }
-    this.save.money -= cost;
+    this.chargeMoney(cost);
     this.save.busHealth[this.bus.spec.id] = { engine: 100, brakes: 100, body: 100, tempC: 83 };
     this.airPressure = 100;
     this.speed = 0;
@@ -1877,7 +1912,7 @@ export class TrayekEropaEngine {
     this.audio.playRepairSound();
     this.unlockAchievement('spbu_service');
     this.emitHud();
-    this.toast(`Servis bengkel selesai (−${formatRp(cost)})`, 'success');
+    this.toast(this.isUnlimitedMoney ? 'Servis bengkel selesai (Gratis · Rp ∞)' : `Servis bengkel selesai (−${formatRp(cost)})`, 'success');
   }
 
   public restAndSleep(isRm = false): void {
@@ -1913,8 +1948,8 @@ export class TrayekEropaEngine {
     const def = ROOM_ITEMS.find((r) => r.id === id);
     if (!def) return { ok: false, message: 'Item tidak ditemukan' };
     if (this.save.roomItems.includes(id)) return { ok: false, message: 'Sudah dimiliki' };
-    if (this.save.money < def.cost) return { ok: false, message: `Saldo kurang (${formatRp(def.cost)})` };
-    this.save.money -= def.cost;
+    if (!this.isUnlimitedMoney && this.save.money < def.cost) return { ok: false, message: `Saldo kurang (${formatRp(def.cost)})` };
+    this.chargeMoney(def.cost);
     this.save.roomItems = [...this.save.roomItems, id];
     this.save.driverStress = Math.max(0, this.save.driverStress - 10);
     this.audio.playFareChime();
@@ -1930,8 +1965,8 @@ export class TrayekEropaEngine {
     if (action === 'coffee') {
       const free = owned.includes('coffee_bar');
       const cost = free ? 0 : 12000;
-      if (!free && this.save.money < cost) return { ok: false, message: 'Saldo kurang untuk beli kopi' };
-      this.save.money -= cost;
+      if (!this.isUnlimitedMoney && !free && this.save.money < cost) return { ok: false, message: 'Saldo kurang untuk beli kopi' };
+      this.chargeMoney(cost);
       const stressCut = free ? 35 : 22;
       this.save.driverStress = Math.max(0, this.save.driverStress - stressCut);
       this.save.driverEnergy = Math.min(100, this.save.driverEnergy + (free ? 24 : 16));
@@ -2084,7 +2119,7 @@ export class TrayekEropaEngine {
   public toggleDoors(): void {
     this.audio.unlock();
     if (Math.abs(this.speed) > 0.6) {
-      this.save.money -= 50000;
+      this.chargeMoney(50000);
       this.save.totalFines += 50000;
       this.sessionFines += 50000;
       this.safetyScore = Math.max(0, this.safetyScore - 8);
@@ -2541,6 +2576,7 @@ export class TrayekEropaEngine {
     const w = this.container.clientWidth || window.innerWidth;
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.renderer.setSize(w, h);
+    this.postFx?.resize(w, h, this.renderer.getPixelRatio());
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
   };
@@ -2802,18 +2838,85 @@ export class TrayekEropaEngine {
     this.headlightsActive = this.lightMode === 'low' || this.lightMode === 'high' || this.highBeamFlash;
 
     const lampOn = nightFactor > 0.35 || isWet || isFog;
-    this.world.lampMaterials.forEach((m) => m.color.set(lampOn ? '#ffde99' : '#64748b'));
+    this.lastAtmosphereFactor = Math.min(1, nightFactor + (isFog ? 0.65 : 0) + (isWet ? 0.45 : 0));
+
+    this.world.lampMaterials.forEach((m, idx) => {
+      if (!lampOn) {
+        m.color.set('#64748b');
+      } else if (idx === 0) {
+        // HDR amber streetlamp bulbs trigger crisp selective emissive bloom
+        m.color.setRGB(2.4, 1.85, 0.95);
+      } else {
+        // Reflective roadside delineator bollards
+        m.color.setRGB(1.9, 0.72, 0.16);
+      }
+    });
+    // Volumetric downward amber cones beneath instanced streetlamps
+    const targetLampCone = lampOn
+      ? Math.min(0.24, 0.08 + nightFactor * 0.11 + (isFog ? 0.06 : 0) + (isWet ? 0.04 : 0))
+      : 0;
+    this.world.lampConeMaterial.uniforms.uOpacity.value = THREE.MathUtils.damp(
+      this.world.lampConeMaterial.uniforms.uOpacity.value,
+      targetLampCone,
+      3.5,
+      dt,
+    );
+
     this.world.facadeMaterials.forEach((m) => {
-      m.emissiveIntensity = THREE.MathUtils.lerp(0.04, 1.35, THREE.MathUtils.clamp(nightFactor * 1.35, 0, 1));
+      m.emissiveIntensity = THREE.MathUtils.lerp(0.04, 1.85, THREE.MathUtils.clamp(nightFactor * 1.35, 0, 1));
     });
 
+    // Golden-hour & morning atmospheric volumetric god-ray shafts toward sun
+    const shaftTarget =
+      sunY > 0.02 && overcast < 0.72
+        ? (0.04 + twilight * 0.095 + (isFog ? 0.035 : 0)) * (1 - overcast * 0.8) * dayFactor
+        : 0;
+    this.world.sunShafts.material.uniforms.uIntensity.value = THREE.MathUtils.damp(
+      this.world.sunShafts.material.uniforms.uIntensity.value,
+      shaftTarget,
+      2.5,
+      dt,
+    );
+    this.world.sunShafts.material.uniforms.uTime.value = this.worldTime;
+    this.world.sunShafts.material.uniforms.uColor.value
+      .set('#ffe4a3')
+      .lerp(_cSun.set('#ff9e58'), twilight * 0.85);
+    this.world.sunShafts.group.visible = this.world.sunShafts.material.uniforms.uIntensity.value > 0.004;
+    if (this.world.sunShafts.group.visible) {
+      this.world.sunShafts.group.position.set(
+        this.pos.x + sunX * 195,
+        Math.max(22, sunY * 135 + 16),
+        this.pos.z + 65,
+      );
+      this.world.sunShafts.group.lookAt(this.pos.x, this.pos.y + 8, this.pos.z);
+    }
+
+    // Dynamic wet-rain asphalt PBR clearcoat & mirror-like grazing sheen
     const wetness = Math.min(1, this.rainIntensity);
-    this.world.roadMaterial.roughness = THREE.MathUtils.lerp(0.8, 0.16, wetness);
-    this.world.roadMaterial.metalness = THREE.MathUtils.lerp(0.08, 0.46, wetness);
+    this.world.roadMaterial.roughness = THREE.MathUtils.lerp(0.78, 0.14, wetness);
+    this.world.roadMaterial.metalness = THREE.MathUtils.lerp(0.08, 0.42, wetness);
+    this.world.roadMaterial.clearcoat = THREE.MathUtils.lerp(0.0, 0.92, wetness);
+    this.world.roadMaterial.clearcoatRoughness = THREE.MathUtils.lerp(0.28, 0.06, wetness);
+    this.world.roadMaterial.envMapIntensity = THREE.MathUtils.lerp(1.0, 1.85, wetness);
 
     if (this.world.waterMaterial.map) {
       this.world.waterMaterial.map.offset.x = (this.worldTime * (isStorm ? 0.08 : 0.03)) % 1;
     }
+    if (this.world.waterMaterial.normalMap) {
+      this.world.waterMaterial.normalMap.offset.x = (this.worldTime * (isStorm ? 0.11 : 0.045)) % 1;
+      this.world.waterMaterial.normalMap.offset.y = (this.worldTime * (isStorm ? 0.06 : 0.02)) % 1;
+    }
+
+    // Update HDR selective bloom + dynamic cinematic color grading pipeline
+    this.postFx?.update({
+      dt,
+      nightFactor,
+      twilight,
+      overcast,
+      isFog,
+      isStorm,
+      lightningFlash: this.lightningFlash,
+    });
 
     const rMat = this.rainPoints.material as THREE.PointsMaterial;
     rMat.opacity = Math.min(0.82, this.rainIntensity * 0.6);
@@ -3029,7 +3132,7 @@ export class TrayekEropaEngine {
         const signed = dx * l.tangent.x + dz * l.tangent.z;
         const near = Math.hypot(dx, dz) < 26;
         if (l.isRed && near && l.lastFrontDist < 0 && signed >= 0 && this.speed > 1.2) {
-          this.save.money -= 75000;
+          this.chargeMoney(75000);
           this.save.totalFines += 75000;
           this.sessionFines += 75000;
           this.safetyScore = Math.max(0, this.safetyScore - 10);
@@ -3076,11 +3179,11 @@ export class TrayekEropaEngine {
         if (near && gate.paidCooldown <= 0 && gate.lastFrontDist < 0 && signed >= 0 && Math.abs(this.speed) > 0.6) {
           gate.paidCooldown = 14;
           const fee = gate.feeRp;
-          this.save.money -= fee;
+          this.chargeMoney(fee);
           this.save.xp += 10;
           this.recalcLevel();
           this.audio.playFareChime();
-          this.toast(`e-Toll Berhasil · ${gate.name} (−${formatRp(fee)})`, 'info');
+          this.toast(this.isUnlimitedMoney ? `e-Toll Berhasil · ${gate.name} (Rp ∞)` : `e-Toll Berhasil · ${gate.name} (−${formatRp(fee)})`, 'info');
           persistSaveData(this.save);
           this.onSaveChange({ ...this.save });
         }
@@ -3520,7 +3623,7 @@ export class TrayekEropaEngine {
             busHealth.body = Math.max(10, busHealth.body - Math.round(11 * dmgScale));
             busHealth.engine = Math.max(12, busHealth.engine - Math.round(7 * dmgScale));
             busHealth.brakes = Math.max(18, busHealth.brakes - Math.round(5 * dmgScale));
-            this.save.money -= 120000;
+            this.chargeMoney(120000);
             this.save.totalFines += 120000;
             this.sessionFines += 120000;
             this.safetyScore = Math.max(0, this.safetyScore - 14);
@@ -4048,7 +4151,7 @@ export class TrayekEropaEngine {
 
       // Realistic comfort thresholds (never punish smooth turns, normal braking, or Rem Angin!)
       if (kmhAbs > 18 && !this.airBrake && (Math.abs(latAccel) > 6.8 || accel < -8.6) && this.passengers > 0 && this.harshCooldown <= 0) {
-        this.save.money -= 15000;
+        this.chargeMoney(15000);
         this.save.totalFines += 15000;
         this.sessionFines += 15000;
         this.safetyScore = Math.max(0, this.safetyScore - 2);
@@ -4390,14 +4493,19 @@ export class TrayekEropaEngine {
     const isParking = this.lightMode !== 'off' || this.highBeamFlash;
     this.bus.headlightMeshes.forEach((m, idx) => {
       const deadSide = bodyFlicker && idx === 0;
-      (m.material as THREE.MeshBasicMaterial).color.set(
-        isHigh && !deadSide ? '#ffffff' : this.headlightsActive && !deadSide ? '#fff3b0' : '#475569',
-      );
+      const mat = m.material as THREE.MeshBasicMaterial;
+      if (isHigh && !deadSide) mat.color.setRGB(3.1, 3.05, 2.7);
+      else if (this.headlightsActive && !deadSide) mat.color.setRGB(2.4, 2.1, 1.35);
+      else mat.color.set('#475569');
     });
     this.bus.parkingLightMeshes.forEach((m, idx) => {
-      (m.material as THREE.MeshBasicMaterial).color.set(
-        isParking ? (idx % 2 === 0 ? '#f8fafc' : '#fde047') : '#475569',
-      );
+      const mat = m.material as THREE.MeshBasicMaterial;
+      if (isParking) {
+        if (idx % 2 === 0) mat.color.setRGB(1.85, 1.9, 2.0);
+        else mat.color.setRGB(2.1, 1.7, 0.55);
+      } else {
+        mat.color.set('#475569');
+      }
     });
     const spotPower = isHigh ? 118 : this.lightMode === 'low' ? 58 : 0;
     const spotDist = isHigh ? 135 : 78;
@@ -4408,17 +4516,45 @@ export class TrayekEropaEngine {
     this.bus.spotRight.distance = spotDist;
     this.bus.spotLeft.angle = spotAngle;
     this.bus.spotRight.angle = spotAngle;
+    // Soft-edge volumetric headlight cones (brighter at night, fog & rain!)
+    const beamVis = this.headlightsActive && (this.lastAtmosphereFactor > 0.1 || isHigh);
+    this.bus.beamLeft.visible = beamVis && !bodyFlicker;
+    this.bus.beamRight.visible = beamVis;
+    const beamScaleZ = isHigh ? 1.48 : 1.0;
+    const beamScaleXY = isHigh ? 1.28 : 1.0;
+    this.bus.beamLeft.scale.set(beamScaleXY, beamScaleXY, beamScaleZ);
+    this.bus.beamRight.scale.set(beamScaleXY, beamScaleXY, beamScaleZ);
+    this.bus.beamMaterial.uniforms.uTime.value = this.worldTime;
+    const targetBeamIntensity = beamVis
+      ? (isHigh ? 0.24 : 0.15) * (0.42 + this.lastAtmosphereFactor * 0.78)
+      : 0;
+    this.bus.beamMaterial.uniforms.uIntensity.value = THREE.MathUtils.damp(
+      this.bus.beamMaterial.uniforms.uIntensity.value,
+      targetBeamIntensity,
+      8.0,
+      dt,
+    );
+    this.bus.beamMaterial.uniforms.uColor.value.set(isHigh ? '#fff9e6' : '#ffefc0');
     this.bus.cabinLight.intensity = this.cabinLight ? 6.5 : 0;
 
-    this.bus.brakeMeshes.forEach((m) =>
-      (m.material as THREE.MeshBasicMaterial).color.set(
-        this.brakeApplied || this.doorsOpen ? '#ff2424' : isParking ? '#b91c1c' : '#551111',
-      ),
-    );
+    this.bus.brakeMeshes.forEach((m) => {
+      const mat = m.material as THREE.MeshBasicMaterial;
+      if (this.brakeApplied || this.doorsOpen) mat.color.setRGB(3.0, 0.28, 0.22);
+      else if (isParking) mat.color.setRGB(1.45, 0.14, 0.12);
+      else mat.color.set('#551111');
+    });
     const leftOn = (this.blinker === 'left' || this.blinker === 'hazard') && this.blinkerPhase;
     const rightOn = (this.blinker === 'right' || this.blinker === 'hazard') && this.blinkerPhase;
-    this.bus.leftBlinkers.forEach((m) => (m.material as THREE.MeshBasicMaterial).color.set(leftOn ? '#f59e0b' : '#451a03'));
-    this.bus.rightBlinkers.forEach((m) => (m.material as THREE.MeshBasicMaterial).color.set(rightOn ? '#f59e0b' : '#451a03'));
+    this.bus.leftBlinkers.forEach((m) => {
+      const mat = m.material as THREE.MeshBasicMaterial;
+      if (leftOn) mat.color.setRGB(2.6, 1.4, 0.18);
+      else mat.color.set('#451a03');
+    });
+    this.bus.rightBlinkers.forEach((m) => {
+      const mat = m.material as THREE.MeshBasicMaterial;
+      if (rightOn) mat.color.setRGB(2.6, 1.4, 0.18);
+      else mat.color.set('#451a03');
+    });
 
     this.syncTrailerTransform(dt);
     const closestNav = this.world.findClosest(this.pos.x, this.pos.z, this.pos.y);
@@ -4672,7 +4808,8 @@ export class TrayekEropaEngine {
       this.camera.lookAt(midX, this.pos.y + 2.0, midZ);
     }
 
-    this.renderer.render(this.scene, this.camera);
+    if (this.postFx) this.postFx.render();
+    else this.renderer.render(this.scene, this.camera);
     if (this.mode === 'playing') this.drawMiniMap();
 
     this.hudAccum += dt;
@@ -5073,6 +5210,7 @@ export class TrayekEropaEngine {
       airServiceBrakeOn: this.retarderLevel > 0,
       shiftCloseDue: this.shiftCloseDue,
       overtimeActive: this.overtimeActive,
+      cheatUnlimitedMoney: this.isUnlimitedMoney,
       audioMixer: this.save.preferences.audio ?? { ...DEFAULT_AUDIO_MIXER },
     });
   }
@@ -5329,6 +5467,7 @@ export class TrayekEropaEngine {
     this.world.dispose();
     this.tex.dispose();
     this.mirrorRT?.dispose();
+    this.postFx?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

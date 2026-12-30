@@ -25,20 +25,82 @@ function finalizeTexture(
   return tex;
 }
 
+function buildNormalFromCanvas(
+  source: HTMLCanvasElement,
+  strength: number,
+  anisotropy: number,
+  repeatX = 1,
+  repeatY = 1,
+): THREE.CanvasTexture {
+  const w = source.width;
+  const h = source.height;
+  const sCtx = source.getContext('2d')!;
+  const src = sCtx.getImageData(0, 0, w, h).data;
+  const [nC, nCtx] = makeCanvas(w, h);
+  const out = nCtx.createImageData(w, h);
+  const dst = out.data;
+
+  const sampleH = (x: number, y: number): number => {
+    const cx = ((x % w) + w) % w;
+    const cy = ((y % h) + h) % h;
+    const idx = (cy * w + cx) * 4;
+    return (src[idx] * 0.299 + src[idx + 1] * 0.587 + src[idx + 2] * 0.114) / 255;
+  };
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const hL = sampleH(x - 1, y);
+      const hR = sampleH(x + 1, y);
+      const hU = sampleH(x, y - 1);
+      const hD = sampleH(x, y + 1);
+      let nx = (hL - hR) * strength;
+      let ny = (hU - hD) * strength;
+      let nz = 1.0;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx /= len;
+      ny /= len;
+      nz /= len;
+      const i = (y * w + x) * 4;
+      dst[i] = Math.round((nx * 0.5 + 0.5) * 255);
+      dst[i + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      dst[i + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      dst[i + 3] = 255;
+    }
+  }
+  nCtx.putImageData(out, 0, 0);
+  return finalizeTexture(nC, anisotropy, false, repeatX, repeatY);
+}
+
+export interface FacadePbrSet {
+  map: THREE.CanvasTexture;
+  emissiveMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
+  roughnessMap: THREE.CanvasTexture;
+}
+
 export interface ProceduralTexturePack {
   roadMap: THREE.CanvasTexture;
   roadRoughness: THREE.CanvasTexture;
+  roadNormal: THREE.CanvasTexture;
   sidewalkMap: THREE.CanvasTexture;
+  sidewalkNormal: THREE.CanvasTexture;
+  sidewalkRoughness: THREE.CanvasTexture;
   curbMap: THREE.CanvasTexture;
+  curbNormal: THREE.CanvasTexture;
   grassMap: THREE.CanvasTexture;
+  grassNormal: THREE.CanvasTexture;
+  grassRoughness: THREE.CanvasTexture;
   waterMap: THREE.CanvasTexture;
+  waterNormal: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
-  facadeOldTown: { map: THREE.CanvasTexture; emissiveMap: THREE.CanvasTexture };
-  facadeStation: { map: THREE.CanvasTexture; emissiveMap: THREE.CanvasTexture };
-  facadeRiver: { map: THREE.CanvasTexture; emissiveMap: THREE.CanvasTexture };
-  facadeCathedral: { map: THREE.CanvasTexture; emissiveMap: THREE.CanvasTexture };
+  facadeOldTown: FacadePbrSet;
+  facadeStation: FacadePbrSet;
+  facadeRiver: FacadePbrSet;
+  facadeCathedral: FacadePbrSet;
   mirrorFallback: THREE.CanvasTexture;
   roofTileMap: THREE.CanvasTexture;
+  roofNormal: THREE.CanvasTexture;
+  roofRoughness: THREE.CanvasTexture;
   dispose: () => void;
 }
 
@@ -49,10 +111,12 @@ function buildFacadePair(
   cols: number,
   style: 'oldtown' | 'station' | 'river' | 'cathedral',
   anisotropy: number,
-): { map: THREE.CanvasTexture; emissiveMap: THREE.CanvasTexture } {
+): FacadePbrSet {
   const S = 512;
   const [c, ctx] = makeCanvas(S, S);
   const [ce, em] = makeCanvas(S, S);
+  const [ch, hCtx] = makeCanvas(S, S);
+  const [cr, rCtx] = makeCanvas(S, S);
 
   // Subtle vertical plaster gradient (darker base weathering -> sunlit upper)
   const wallGrad = ctx.createLinearGradient(0, 0, 0, S);
@@ -65,6 +129,11 @@ function buildFacadePair(
   ctx.fillRect(0, 0, S, 24);
   em.fillStyle = '#000000';
   em.fillRect(0, 0, S, S);
+  // Mid-height plaster wall; matte roughness
+  hCtx.fillStyle = '#909090';
+  hCtx.fillRect(0, 0, S, S);
+  rCtx.fillStyle = '#cfcfcf';
+  rCtx.fillRect(0, 0, S, S);
 
   // Architectural stone/stucco texture noise
   for (let i = 0; i < 1400; i++) {
@@ -139,19 +208,37 @@ function buildFacadePair(
       ctx.closePath();
       ctx.fill();
 
+      // PBR relief: raised outer frame, deeply recessed smooth reflective window glass
+      hCtx.fillStyle = '#d4d4d4';
+      hCtx.fillRect(wx - 3, wy - 3, ww + 6, wh + 6);
+      hCtx.fillStyle = '#282828';
+      hCtx.fillRect(wx, wy, ww, wh);
+      rCtx.fillStyle = '#181818';
+      rCtx.fillRect(wx, wy, ww, wh);
+
       // Mullion cross
       ctx.fillStyle = '#e2e8f0';
       ctx.fillRect(wx + ww / 2 - 2, wy, 4, wh);
       ctx.fillRect(wx, wy + wh * 0.5, ww, 4);
+      hCtx.fillStyle = '#bcbcbc';
+      hCtx.fillRect(wx + ww / 2 - 2, wy, 4, wh);
+      hCtx.fillRect(wx, wy + wh * 0.5, ww, 4);
+      rCtx.fillStyle = '#b4b4b4';
+      rCtx.fillRect(wx + ww / 2 - 2, wy, 4, wh);
+      rCtx.fillRect(wx, wy + wh * 0.5, ww, 4);
 
       // Window sill & AC mini-box on selected floors
       ctx.fillStyle = trimHex;
       ctx.fillRect(wx - 8, wy + wh + 3, ww + 16, 7);
+      hCtx.fillStyle = '#efefef';
+      hCtx.fillRect(wx - 8, wy + wh + 3, ww + 16, 7);
       if ((r + col) % 3 === 1 && style !== 'cathedral') {
         ctx.fillStyle = '#e2e8f0';
         ctx.fillRect(wx + ww - 20, wy + wh + 10, 22, 13);
         ctx.fillStyle = '#334155';
         ctx.fillRect(wx + ww - 16, wy + wh + 13, 10, 7);
+        hCtx.fillStyle = '#f2f2f2';
+        hCtx.fillRect(wx + ww - 20, wy + wh + 10, 22, 13);
       }
 
       // Warm lit window emissive
@@ -180,11 +267,17 @@ function buildFacadePair(
     sg.addColorStop(1, '#09111a');
     ctx.fillStyle = sg;
     ctx.fillRect(sx + 4, 424, sw - 8, 74);
+    hCtx.fillStyle = '#202020';
+    hCtx.fillRect(sx + 4, 424, sw - 8, 74);
+    rCtx.fillStyle = '#1a1a1a';
+    rCtx.fillRect(sx + 4, 424, sw - 8, 74);
 
     if (col % 2 === 0) {
       const awningColor = style === 'oldtown' ? '#b91c1c' : style === 'river' ? '#0f766e' : '#1d4ed8';
       ctx.fillStyle = awningColor;
       ctx.fillRect(sx - 4, 412, sw + 8, 18);
+      hCtx.fillStyle = '#f8f8f8';
+      hCtx.fillRect(sx - 4, 412, sw + 8, 18);
       ctx.fillStyle = 'rgba(255,255,255,0.4)';
       for (let ax = sx; ax < sx + sw; ax += 18) {
         ctx.fillRect(ax, 412, 8, 18);
@@ -196,7 +289,9 @@ function buildFacadePair(
 
   const map = finalizeTexture(c, anisotropy, true, 1, 1);
   const emissiveMap = finalizeTexture(ce, anisotropy, true, 1, 1);
-  return { map, emissiveMap };
+  const normalMap = buildNormalFromCanvas(ch, 3.2, anisotropy, 1, 1);
+  const roughnessMap = finalizeTexture(cr, anisotropy, false, 1, 1);
+  return { map, emissiveMap, normalMap, roughnessMap };
 }
 
 export function createProceduralTextures(anisotropy: number): ProceduralTexturePack {
@@ -291,6 +386,7 @@ export function createProceduralTextures(anisotropy: number): ProceduralTextureP
     rrCtx.fillRect(x, y, 2, 2);
   }
   const roadRoughness = finalizeTexture(rrC, anisotropy, false, 1, 1);
+  const roadNormal = buildNormalFromCanvas(rrC, 2.2, anisotropy, 1, 1);
 
   // 2. Interlocking Concrete Pavers Sidewalk (512x512)
   const [swC, swCtx] = makeCanvas(512, 512);
@@ -308,6 +404,19 @@ export function createProceduralTextures(anisotropy: number): ProceduralTextureP
     }
   }
   const sidewalkMap = finalizeTexture(swC, anisotropy, true, 1, 1);
+  const sidewalkNormal = buildNormalFromCanvas(swC, 2.6, anisotropy, 1, 1);
+  const [swRC, swRCtx] = makeCanvas(256, 256);
+  swRCtx.fillStyle = '#dcdcdc';
+  swRCtx.fillRect(0, 0, 256, 256);
+  for (let r = 0; r < 16; r++) {
+    const off = r % 2 === 0 ? 0 : 8;
+    for (let c = -1; c < 17; c++) {
+      const shade = 175 + ((r * 19 + c * 31) % 45);
+      swRCtx.fillStyle = `rgb(${shade},${shade},${shade})`;
+      swRCtx.fillRect(c * 16 + off + 1, r * 16 + 1, 14, 14);
+    }
+  }
+  const sidewalkRoughness = finalizeTexture(swRC, anisotropy, false, 1, 1);
 
   // 3. Indonesian Black-and-White Painted Road Curb
   const [cbC, cbCtx] = makeCanvas(64, 256);
@@ -318,6 +427,7 @@ export function createProceduralTextures(anisotropy: number): ProceduralTextureP
     cbCtx.fillRect(0, y + 58, 64, 6);
   }
   const curbMap = finalizeTexture(cbC, anisotropy, true, 1, 1);
+  const curbNormal = buildNormalFromCanvas(cbC, 1.8, anisotropy, 1, 1);
 
   // 4. Rich Tropical Riau Grass & Soil Ground (512x512, crisp repeat)
   const [grC, grCtx] = makeCanvas(512, 512);
@@ -334,6 +444,18 @@ export function createProceduralTextures(anisotropy: number): ProceduralTextureP
     grCtx.fillRect(x, y, soil ? 8 : 5, soil ? 6 : 9);
   }
   const grassMap = finalizeTexture(grC, anisotropy, true, 96, 96);
+  const grassNormal = buildNormalFromCanvas(grC, 1.9, anisotropy, 96, 96);
+  const [grRC, grRCtx] = makeCanvas(256, 256);
+  grRCtx.fillStyle = '#e5e5e5';
+  grRCtx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 3200; i++) {
+    const x = (i * 83 + 11) % 256;
+    const y = (i * 157 + 23) % 256;
+    const v = 185 + (i % 55);
+    grRCtx.fillStyle = `rgb(${v},${v},${v})`;
+    grRCtx.fillRect(x, y, 4, 4);
+  }
+  const grassRoughness = finalizeTexture(grRC, anisotropy, false, 96, 96);
 
   // 5. Shimmering Tropical River Water (Sungai Siak / Kampar)
   const [wC, wCtx] = makeCanvas(512, 512);
@@ -355,6 +477,29 @@ export function createProceduralTextures(anisotropy: number): ProceduralTextureP
     wCtx.stroke();
   }
   const waterMap = finalizeTexture(wC, anisotropy, true, 8, 22);
+  // Seamless multi-frequency water ripple heightfield for animated normal mapping
+  const [wnC, wnCtx] = makeCanvas(256, 256);
+  const wImg = wnCtx.createImageData(256, 256);
+  for (let y = 0; y < 256; y++) {
+    for (let x = 0; x < 256; x++) {
+      const u = (x / 256) * Math.PI * 2;
+      const v = (y / 256) * Math.PI * 2;
+      const hVal =
+        0.5 +
+        0.22 * Math.sin(u * 4 + v * 2) +
+        0.14 * Math.cos(u * 6 - v * 5) +
+        0.09 * Math.sin(u * 11 + v * 7) +
+        0.05 * Math.cos(u * 14 - v * 13);
+      const b = Math.max(0, Math.min(255, Math.round(hVal * 255)));
+      const idx = (y * 256 + x) * 4;
+      wImg.data[idx] = b;
+      wImg.data[idx + 1] = b;
+      wImg.data[idx + 2] = b;
+      wImg.data[idx + 3] = 255;
+    }
+  }
+  wnCtx.putImageData(wImg, 0, 0);
+  const waterNormal = buildNormalFromCanvas(wnC, 3.0, anisotropy, 12, 26);
 
   // 6. Soft Radial Contact Shadow
   const [csC, csCtx] = makeCanvas(128, 128);
@@ -380,6 +525,8 @@ export function createProceduralTextures(anisotropy: number): ProceduralTextureP
     }
   }
   const roofTileMap = finalizeTexture(rfC, anisotropy, true, 3, 3);
+  const roofNormal = buildNormalFromCanvas(rfC, 2.8, anisotropy, 3, 3);
+  const roofRoughness = finalizeTexture(rfC, anisotropy, false, 3, 3);
 
   // 8. Side mirror fallback stylized glass reflection
   const [mfC, mfCtx] = makeCanvas(128, 160);
@@ -408,10 +555,17 @@ export function createProceduralTextures(anisotropy: number): ProceduralTextureP
   return {
     roadMap,
     roadRoughness,
+    roadNormal,
     sidewalkMap,
+    sidewalkNormal,
+    sidewalkRoughness,
     curbMap,
+    curbNormal,
     grassMap,
+    grassNormal,
+    grassRoughness,
     waterMap,
+    waterNormal,
     contactShadow,
     facadeOldTown,
     facadeStation,
@@ -419,25 +573,44 @@ export function createProceduralTextures(anisotropy: number): ProceduralTextureP
     facadeCathedral,
     mirrorFallback,
     roofTileMap,
+    roofNormal,
+    roofRoughness,
     dispose() {
       const all = [
         roadMap,
         roadRoughness,
+        roadNormal,
         sidewalkMap,
+        sidewalkNormal,
+        sidewalkRoughness,
         curbMap,
+        curbNormal,
         grassMap,
+        grassNormal,
+        grassRoughness,
         waterMap,
+        waterNormal,
         contactShadow,
         facadeOldTown.map,
         facadeOldTown.emissiveMap,
+        facadeOldTown.normalMap,
+        facadeOldTown.roughnessMap,
         facadeStation.map,
         facadeStation.emissiveMap,
+        facadeStation.normalMap,
+        facadeStation.roughnessMap,
         facadeRiver.map,
         facadeRiver.emissiveMap,
+        facadeRiver.normalMap,
+        facadeRiver.roughnessMap,
         facadeCathedral.map,
         facadeCathedral.emissiveMap,
+        facadeCathedral.normalMap,
+        facadeCathedral.roughnessMap,
         mirrorFallback,
         roofTileMap,
+        roofNormal,
+        roofRoughness,
       ];
       all.forEach((t) => t.dispose());
     },

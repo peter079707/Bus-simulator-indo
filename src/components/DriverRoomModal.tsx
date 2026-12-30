@@ -11,7 +11,7 @@ import {
   Wind,
   X,
 } from 'lucide-react';
-import { formatRp, ROOM_ITEMS, type HudSnapshot, type RoomItemId, type SaveData } from '../game/types';
+import { formatRp, formatSaldo, ROOM_ITEMS, type HudSnapshot, type RoomItemId, type SaveData } from '../game/types';
 
 interface DriverRoomModalProps {
   hud: HudSnapshot;
@@ -72,7 +72,11 @@ export function DriverRoomModal({
                 Kamar Sopir (Mes PO)
               </h2>
               <p className="mt-0.5 text-xs text-slate-400 font-mono-num">
-                Saldo: <span className="font-bold text-amber-400">{formatRp(save.money)}</span> ·{' '}
+                Saldo:{' '}
+                <span className={`font-bold ${save.cheatUnlimitedMoney ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  {formatSaldo(save.money, save.cheatUnlimitedMoney)}
+                </span>{' '}
+                ·{' '}
                 {owned.length}/{ROOM_ITEMS.length} Fasilitas Terpasang
               </p>
             </div>
@@ -306,7 +310,7 @@ export function DriverRoomModal({
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {ROOM_ITEMS.map((item) => {
               const isOwned = has(item.id);
-              const affordable = save.money >= item.cost;
+              const affordable = save.cheatUnlimitedMoney === true || save.money >= item.cost;
               return (
                 <div
                   key={item.id}

@@ -35,6 +35,9 @@ export default function App() {
   const [ytOpen, setYtOpen] = useState(false);
   const [ytMinimized, setYtMinimized] = useState(false);
   const [ytTrack, setYtTrack] = useState<YouTubeTrack | null>(null);
+  const [cheatBanner, setCheatBanner] = useState<{ text: string; active: boolean } | null>(null);
+  const cheatBufRef = useRef('');
+  const cheatTimerRef = useRef<number | null>(null);
 
   const dailyPiket = useMemo(
     () => buildDailyPiket(save.shiftDay, save.level, save.lastPiketRouteId),
@@ -145,9 +148,56 @@ export default function App() {
     engineRef.current?.setTouchControl(c, a);
   }, []);
 
-  // Keep keyboard shortcuts synced with React UI mode
+  const triggerUnlimitedCheat = useCallback(() => {
+    if (!engineRef.current) return;
+    const next = engineRef.current.toggleUnlimitedMoneyCheat();
+    setCheatBanner({
+      text: next ? 'CHEAT 7797 AKTIF · Uang Unlimited (Rp ∞)' : 'CHEAT 7797 NONAKTIF · Saldo kembali normal',
+      active: next,
+    });
+    if (cheatTimerRef.current) window.clearTimeout(cheatTimerRef.current);
+    cheatTimerRef.current = window.setTimeout(() => setCheatBanner(null), 2800);
+  }, []);
+
+  const handleSubmitCheatCode = useCallback(
+    (code: string): { ok: boolean; message: string } => {
+      const cleaned = code.trim();
+      if (cleaned === '7797') {
+        const next = engineRef.current?.toggleUnlimitedMoneyCheat() ?? false;
+        setCheatBanner({
+          text: next ? 'CHEAT 7797 AKTIF · Uang Unlimited (Rp ∞)' : 'CHEAT 7797 NONAKTIF · Saldo kembali normal',
+          active: next,
+        });
+        if (cheatTimerRef.current) window.clearTimeout(cheatTimerRef.current);
+        cheatTimerRef.current = window.setTimeout(() => setCheatBanner(null), 2800);
+        return {
+          ok: true,
+          message: next ? 'Uang Unlimited AKTIF (Rp ∞)' : 'Uang Unlimited NONAKTIF',
+        };
+      }
+      return { ok: false, message: 'Kode cheat tidak valid' };
+    },
+    [],
+  );
+
+  // Keep keyboard shortcuts & global 7797 cheat sequence synced with React UI mode
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typingInField =
+        !!target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
+
+      if (!typingInField && /^[0-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const nextBuf = (cheatBufRef.current + e.key).slice(-4);
+        cheatBufRef.current = nextBuf;
+        if (nextBuf === '7797') {
+          cheatBufRef.current = '';
+          triggerUnlimitedCheat();
+          return;
+        }
+      }
+
       if (e.key === 'Escape') {
         if (ytOpen) {
           setYtOpen(false);
@@ -177,16 +227,24 @@ export default function App() {
         if (mode === 'playing') openMode('paused');
         else if (mode === 'paused') openMode('playing');
         else if (mode === 'garage') openMode(prevModeRef.current);
-      } else if (e.key.toLowerCase() === 'g' && mode === 'playing') {
+      } else if (!typingInField && e.key.toLowerCase() === 'g' && mode === 'playing') {
         openMode('garage');
-      } else if (e.key.toLowerCase() === 'p' && mode === 'playing') {
+      } else if (!typingInField && e.key.toLowerCase() === 'p' && mode === 'playing') {
         if (mapOpen) closeMap();
         else openMap();
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [mode, mapOpen, roomOpen, miniGameOpen, ceklokMode, missionsOpen, ytOpen, ytTrack, openMode, openMap, closeMap]);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [mode, mapOpen, roomOpen, miniGameOpen, ceklokMode, missionsOpen, ytOpen, ytTrack, openMode, openMap, closeMap, triggerUnlimitedCheat]);
+
+  useEffect(() => {
+    return () => {
+      if (cheatTimerRef.current) window.clearTimeout(cheatTimerRef.current);
+    };
+  }, []);
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#0b1118]">
@@ -398,6 +456,7 @@ export default function App() {
           youtubeActive={!!ytTrack}
           onResetRoad={() => engineRef.current?.resetBusOnRoad()}
           onResetProgress={() => engineRef.current?.resetProgress()}
+          onSubmitCheatCode={handleSubmitCheatCode}
         />
       )}
       {/* In-App YouTube Song Picker & Floating Mini Player */}
@@ -416,6 +475,17 @@ export default function App() {
           if (ytTrack) setYtMinimized(true);
         }}
       />
+      {cheatBanner && (
+        <div
+          className={`pointer-events-none fixed left-1/2 top-4 z-[90] -translate-x-1/2 rounded-xl border px-4 py-2 font-mono-num text-xs font-bold shadow-2xl ${
+            cheatBanner.active
+              ? 'border-emerald-400/70 bg-emerald-950/95 text-emerald-200'
+              : 'border-amber-400/60 bg-slate-900/95 text-amber-200'
+          }`}
+        >
+          {cheatBanner.text}
+        </div>
+      )}
       <OfflineIndicator />
     </div>
   );

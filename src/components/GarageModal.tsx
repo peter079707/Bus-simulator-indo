@@ -22,6 +22,7 @@ import {
   RIM_COLORS,
   createDefaultMod,
   formatRp,
+  formatSaldo,
   type BusModState,
   type HornMode,
   type SaveData,
@@ -107,7 +108,9 @@ export function GarageModal({
         </div>
 
         <div className="rounded-lg border border-white/15 bg-[#0b1118]/92 px-4 py-2 text-sm font-mono-num">
-          <span className="font-bold text-amber-400">{formatRp(save.money)}</span>
+          <span className={`font-bold ${save.cheatUnlimitedMoney ? 'text-emerald-400' : 'text-amber-400'}`}>
+            {formatSaldo(save.money, save.cheatUnlimitedMoney)}
+          </span>
         </div>
       </div>
 

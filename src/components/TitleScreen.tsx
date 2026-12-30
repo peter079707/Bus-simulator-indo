@@ -16,7 +16,7 @@ import {
   Warehouse,
 } from 'lucide-react';
 import { RIAU_ROUTE_LIST } from '../game/osrm';
-import { formatRp, type DailyPiketInfo, type MissionMode, type SaveData } from '../game/types';
+import { formatRp, formatSaldo, type DailyPiketInfo, type MissionMode, type SaveData } from '../game/types';
 import { PWAInstallButton } from './PWAInstall';
 
 interface TitleScreenProps {
@@ -280,7 +280,9 @@ export function TitleScreen({
         <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono-num text-xs font-medium text-slate-200/90 drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)]">
           <span>Level {save.level}</span>
           <span aria-hidden="true">·</span>
-          <span>{formatRp(save.money)}</span>
+          <span className={save.cheatUnlimitedMoney ? 'font-bold text-emerald-300' : undefined}>
+            {formatSaldo(save.money, save.cheatUnlimitedMoney)}
+          </span>
           <span aria-hidden="true">·</span>
           <span>{save.totalShiftsDone} Shift</span>
           <span aria-hidden="true">·</span>

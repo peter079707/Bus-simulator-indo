@@ -1,7 +1,9 @@
 import * as THREE from 'three';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 import type { LocationKind, RouteData } from './types';
 import type { ProceduralTexturePack } from './textures';
 import { buildCatalogBuilding, buildCatalogNpc, type BuildingMaterials } from './catalogAssets';
+import { createStreetLampConeMaterial, createSunShaftRig, type SunShaftRig } from './volumetrics';
 
 export interface RoadSample {
   u: number;
@@ -104,11 +106,13 @@ export interface BuiltWorld {
   roadLength: number;
   samples: RoadSample[];
   sampleCount: number;
-  roadMaterial: THREE.MeshStandardMaterial;
-  waterMaterial: THREE.MeshStandardMaterial;
+  roadMaterial: THREE.MeshPhysicalMaterial;
+  waterMaterial: THREE.MeshPhysicalMaterial;
   cloudGroup: THREE.Group;
   cloudMaterial: THREE.MeshBasicMaterial;
   lampMaterials: THREE.MeshBasicMaterial[];
+  lampConeMaterial: THREE.ShaderMaterial;
+  sunShafts: SunShaftRig;
   facadeMaterials: THREE.MeshStandardMaterial[];
   pois: PoiNode[];
   lights: TrafficLightNode[];
@@ -152,6 +156,7 @@ export function buildWorld(
   scene: THREE.Scene,
   tex: ProceduralTexturePack,
   route: RouteData,
+  isSoftwareGl = false,
 ): BuiltWorld {
   const rootGroup = new THREE.Group();
   scene.add(rootGroup);
@@ -602,21 +607,31 @@ export function buildWorld(
   }
   rootGroup.add(cloudGroup);
 
+  const sunMat = new THREE.MeshBasicMaterial({ color: '#fff4cf', fog: false });
+  sunMat.color.setRGB(2.4, 2.15, 1.55);
   const sunDisc = new THREE.Mesh(
     new THREE.SphereGeometry(18, 16, 12),
-    new THREE.MeshBasicMaterial({ color: '#fff4cf', fog: false }),
+    sunMat,
   );
   rootGroup.add(sunDisc);
 
+  const sunShafts = createSunShaftRig();
+  rootGroup.add(sunShafts.group);
+
+  const moonMat = new THREE.MeshBasicMaterial({ color: '#dbeafe', fog: false });
+  moonMat.color.setRGB(1.4, 1.55, 1.85);
   const moonDisc = new THREE.Mesh(
     new THREE.SphereGeometry(13, 16, 12),
-    new THREE.MeshBasicMaterial({ color: '#dbeafe', fog: false }),
+    moonMat,
   );
   rootGroup.add(moonDisc);
 
-  // --- 2. SCULPTED TERRAIN & TROPICAL RIAU VALLEY ---
+  // --- 2. SCULPTED TERRAIN & TROPICAL RIAU VALLEY (PBR Normal + Roughness) ---
   const terrainMat = new THREE.MeshStandardMaterial({
     map: tex.grassMap,
+    normalMap: tex.grassNormal,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: tex.grassRoughness,
     color: route.mode === 'akap' ? '#497a3e' : '#578246',
     roughness: 0.94,
   });
@@ -663,11 +678,34 @@ export function buildWorld(
   rootGroup.add(ground);
 
   // River passing perpendicularly beneath bridge center (Sungai Siak / Sungai Kampar)
-  const waterMaterial = new THREE.MeshStandardMaterial({
+  // Real-time planar Reflector on GPU blended beneath translucent normal-mapped water!
+  let riverReflector: Reflector | null = null;
+  if (!isSoftwareGl) {
+    const reflGeo = new THREE.PlaneGeometry(920, 68);
+    riverReflector = new Reflector(reflGeo, {
+      clipBias: 0.004,
+      textureWidth: 512,
+      textureHeight: 512,
+      color: 0x6f96ad,
+    });
+    riverReflector.rotation.x = -Math.PI / 2;
+    riverReflector.rotation.z = bridgeMidSample.yaw;
+    riverReflector.position.set(bridgeMidSample.point.x, riverY - 0.04, bridgeMidSample.point.z);
+    rootGroup.add(riverReflector);
+  }
+
+  const waterMaterial = new THREE.MeshPhysicalMaterial({
     map: tex.waterMap,
+    normalMap: tex.waterNormal,
+    normalScale: new THREE.Vector2(0.45, 0.45),
     color: '#1b6d8e',
-    roughness: 0.14,
-    metalness: 0.36,
+    roughness: 0.1,
+    metalness: 0.28,
+    clearcoat: 0.9,
+    clearcoatRoughness: 0.08,
+    envMapIntensity: 1.35,
+    transparent: !isSoftwareGl,
+    opacity: isSoftwareGl ? 1.0 : 0.56,
   });
   const riverGeo = new THREE.PlaneGeometry(920, 68);
   riverGeo.rotateX(-Math.PI / 2);
@@ -752,11 +790,16 @@ export function buildWorld(
   const sidewalkUvV = Math.max(90, Math.round(totalArcLen / 9.5));
   const curbUvV = Math.max(110, Math.round(totalArcLen / 4.2));
 
-  const roadMaterial = new THREE.MeshStandardMaterial({
+  const roadMaterial = new THREE.MeshPhysicalMaterial({
     map: tex.roadMap,
     roughnessMap: tex.roadRoughness,
+    normalMap: tex.roadNormal,
+    normalScale: new THREE.Vector2(0.65, 0.65),
     roughness: 0.78,
     metalness: 0.08,
+    clearcoat: 0.0,
+    clearcoatRoughness: 0.16,
+    envMapIntensity: 1.05,
     polygonOffset: true,
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2,
@@ -764,12 +807,17 @@ export function buildWorld(
 
   const sidewalkMaterial = new THREE.MeshStandardMaterial({
     map: tex.sidewalkMap,
+    normalMap: tex.sidewalkNormal,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: tex.sidewalkRoughness,
     color: '#c9c4ba',
     roughness: 0.86,
   });
 
   const curbMaterial = new THREE.MeshStandardMaterial({
     map: tex.curbMap,
+    normalMap: tex.curbNormal,
+    normalScale: new THREE.Vector2(0.55, 0.55),
     roughness: 0.72,
   });
 
@@ -1018,36 +1066,55 @@ export function buildWorld(
   const facadeMaterials: THREE.MeshStandardMaterial[] = [
     new THREE.MeshStandardMaterial({
       map: tex.facadeOldTown.map,
+      normalMap: tex.facadeOldTown.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: tex.facadeOldTown.roughnessMap,
       emissive: new THREE.Color('#ffbe66'),
       emissiveMap: tex.facadeOldTown.emissiveMap,
       emissiveIntensity: 0.05,
-      roughness: 0.78,
+      roughness: 0.88,
     }),
     new THREE.MeshStandardMaterial({
       map: tex.facadeStation.map,
+      normalMap: tex.facadeStation.normalMap,
+      normalScale: new THREE.Vector2(0.9, 0.9),
+      roughnessMap: tex.facadeStation.roughnessMap,
       emissive: new THREE.Color('#ffd38a'),
       emissiveMap: tex.facadeStation.emissiveMap,
       emissiveIntensity: 0.05,
-      roughness: 0.72,
+      roughness: 0.82,
     }),
     new THREE.MeshStandardMaterial({
       map: tex.facadeRiver.map,
+      normalMap: tex.facadeRiver.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: tex.facadeRiver.roughnessMap,
       emissive: new THREE.Color('#ffe0a3'),
       emissiveMap: tex.facadeRiver.emissiveMap,
       emissiveIntensity: 0.05,
-      roughness: 0.62,
-      metalness: 0.14,
+      roughness: 0.72,
+      metalness: 0.16,
     }),
     new THREE.MeshStandardMaterial({
       map: tex.facadeCathedral.map,
+      normalMap: tex.facadeCathedral.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: tex.facadeCathedral.roughnessMap,
       emissive: new THREE.Color('#ffcb77'),
       emissiveMap: tex.facadeCathedral.emissiveMap,
       emissiveIntensity: 0.05,
-      roughness: 0.76,
+      roughness: 0.86,
     }),
   ];
 
-  const roofTerracotta = new THREE.MeshStandardMaterial({ map: tex.roofTileMap, color: '#9c3f2e', roughness: 0.8 });
+  const roofTerracotta = new THREE.MeshStandardMaterial({
+    map: tex.roofTileMap,
+    normalMap: tex.roofNormal,
+    normalScale: new THREE.Vector2(0.9, 0.9),
+    roughnessMap: tex.roofRoughness,
+    color: '#9c3f2e',
+    roughness: 0.82,
+  });
   const roofGreen = new THREE.MeshStandardMaterial({ color: '#1a5646', roughness: 0.58, metalness: 0.25 });
   const plinthMat = new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.86 });
   const parapetMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.7 });
@@ -1786,35 +1853,142 @@ export function buildWorld(
     rootGroup.add(peak);
   }
 
-  // --- 7. MODERN STREETLAMPS ---
+  // --- 7. PROCEDURAL INSTANCED STREETLAMPS, VOLUMETRIC CONES, BOLLARDS & SHRUBS ---
   const lampMaterials: THREE.MeshBasicMaterial[] = [];
-  const poleMat = new THREE.MeshStandardMaterial({ color: '#1f2937', roughness: 0.38, metalness: 0.72 });
+  const poleMat = new THREE.MeshStandardMaterial({ color: '#263240', roughness: 0.34, metalness: 0.78 });
   const bulbMat = new THREE.MeshBasicMaterial({ color: '#fef3c7' });
   lampMaterials.push(bulbMat);
-  const sharedPoleGeo = new THREE.CylinderGeometry(0.1, 0.16, 6.4, 8);
-  const sharedArmGeo = new THREE.BoxGeometry(2.0, 0.13, 0.13);
-  const sharedHeadGeo = new THREE.BoxGeometry(1.05, 0.22, 0.42);
+  const lampConeMaterial = createStreetLampConeMaterial();
 
+  const lampSpots: { x: number; y: number; z: number; yaw: number; sideMul: number }[] = [];
   for (let i = 8; i < SAMPLE_COUNT; i += 28) {
     if (suppressSide[i]) continue;
     const s = samples[i];
     const sideMul = i % 56 === 8 ? -1 : 1;
     const onFly = flyoverMask[i] === 1;
-    const lampG = new THREE.Group();
-    // Mount lamps cleanly atop jersey parapet (±9.05m) on flyovers instead of floating in empty air!
-    lampG.position.copy(s.point).addScaledVector(s.right, sideMul * (onFly ? 9.05 : 9.8));
-    if (onFly) lampG.position.y += 1.05;
-    lampG.rotation.y = s.yaw;
-    const pole = new THREE.Mesh(sharedPoleGeo, poleMat);
-    pole.position.y = 3.2;
-    const arm = new THREE.Mesh(sharedArmGeo, poleMat);
-    arm.position.set(sideMul * 0.92, 6.28, 0);
-    arm.rotation.z = sideMul * 0.08;
-    const head = new THREE.Mesh(sharedHeadGeo, bulbMat);
-    head.position.set(sideMul * 1.65, 6.22, 0);
-    lampG.add(pole, arm, head);
-    rootGroup.add(lampG);
-    registerStream(lampG, lampG.position.x, lampG.position.z, 165);
+    const p = s.point.clone().addScaledVector(s.right, sideMul * (onFly ? 9.05 : 9.8));
+    lampSpots.push({
+      x: p.x,
+      y: p.y + (onFly ? 1.05 : 0),
+      z: p.z,
+      yaw: s.yaw,
+      sideMul,
+    });
+  }
+
+  if (lampSpots.length > 0) {
+    const sharedPoleGeo = new THREE.CylinderGeometry(0.1, 0.16, 6.4, 8);
+    const sharedArmGeo = new THREE.BoxGeometry(2.0, 0.13, 0.13);
+    const sharedHeadGeo = new THREE.BoxGeometry(1.05, 0.22, 0.42);
+    const coneGeo = new THREE.CylinderGeometry(0.32, 3.8, 6.0, 14, 1, true);
+
+    const poleInst = new THREE.InstancedMesh(sharedPoleGeo, poleMat, lampSpots.length);
+    const armInst = new THREE.InstancedMesh(sharedArmGeo, poleMat, lampSpots.length);
+    const headInst = new THREE.InstancedMesh(sharedHeadGeo, bulbMat, lampSpots.length);
+    const coneInst = new THREE.InstancedMesh(coneGeo, lampConeMaterial, lampSpots.length);
+
+    const lPivot = new THREE.Object3D();
+    const lLocal = new THREE.Vector3();
+    for (let k = 0; k < lampSpots.length; k++) {
+      const sp = lampSpots[k];
+      const cosY = Math.cos(sp.yaw);
+      const sinY = Math.sin(sp.yaw);
+      const placeLocal = (lx: number, ly: number, lz: number, rx = 0, rz = 0) => {
+        lLocal.set(lx * cosY + lz * sinY, ly, -lx * sinY + lz * cosY);
+        lPivot.position.set(sp.x + lLocal.x, sp.y + lLocal.y, sp.z + lLocal.z);
+        lPivot.rotation.set(rx, sp.yaw, rz);
+        lPivot.scale.set(1, 1, 1);
+        lPivot.updateMatrix();
+      };
+
+      placeLocal(0, 3.2, 0);
+      poleInst.setMatrixAt(k, lPivot.matrix);
+      cTmp.setHSL(0.58, 0.08, 0.82 + (k % 3) * 0.08);
+      poleInst.setColorAt(k, cTmp);
+
+      placeLocal(sp.sideMul * 0.92, 6.28, 0, 0, sp.sideMul * 0.08);
+      armInst.setMatrixAt(k, lPivot.matrix);
+
+      placeLocal(sp.sideMul * 1.65, 6.22, 0);
+      headInst.setMatrixAt(k, lPivot.matrix);
+
+      placeLocal(sp.sideMul * 1.65, 3.12, 0);
+      coneInst.setMatrixAt(k, lPivot.matrix);
+    }
+    poleInst.computeBoundingSphere();
+    armInst.computeBoundingSphere();
+    headInst.computeBoundingSphere();
+    coneInst.computeBoundingSphere();
+    coneInst.renderOrder = 2;
+    rootGroup.add(poleInst, armInst, headInst, coneInst);
+  }
+
+  // Instanced roadside reflector delineator bollards (crisp visual curve guidance at night!)
+  const bollardSpots: { x: number; y: number; z: number; yaw: number }[] = [];
+  for (let i = 4; i < SAMPLE_COUNT; i += 14) {
+    if (suppressSide[i] || flyoverMask[i] === 1) continue;
+    const s = samples[i];
+    for (const side of [-1, 1]) {
+      const bp = s.point.clone().addScaledVector(s.right, side * 8.42);
+      bollardSpots.push({ x: bp.x, y: bp.y + SIDEWALK_Y + 0.04, z: bp.z, yaw: s.yaw });
+    }
+  }
+  if (bollardSpots.length > 0) {
+    const bPostGeo = new THREE.CylinderGeometry(0.055, 0.065, 0.72, 6);
+    const bCapGeo = new THREE.BoxGeometry(0.12, 0.12, 0.09);
+    const bPostMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.45, metalness: 0.1 });
+    const bCapMat = new THREE.MeshBasicMaterial({ color: '#f97316' });
+    bCapMat.color.setRGB(1.8, 0.78, 0.18);
+    lampMaterials.push(bCapMat);
+
+    const bPostInst = new THREE.InstancedMesh(bPostGeo, bPostMat, bollardSpots.length);
+    const bCapInst = new THREE.InstancedMesh(bCapGeo, bCapMat, bollardSpots.length);
+    for (let k = 0; k < bollardSpots.length; k++) {
+      const bs = bollardSpots[k];
+      dummy.position.set(bs.x, bs.y + 0.36, bs.z);
+      dummy.rotation.set(0, bs.yaw, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      bPostInst.setMatrixAt(k, dummy.matrix);
+
+      dummy.position.set(bs.x, bs.y + 0.64, bs.z);
+      dummy.updateMatrix();
+      bCapInst.setMatrixAt(k, dummy.matrix);
+    }
+    bPostInst.computeBoundingSphere();
+    bCapInst.computeBoundingSphere();
+    rootGroup.add(bPostInst, bCapInst);
+  }
+
+  // Instanced tropical roadside shrubs / undergrowth clusters grounded flush to terrain
+  const shrubSpots: { x: number; y: number; z: number; s: number }[] = [];
+  for (let i = 0; i < 190; i++) {
+    const sIdx = Math.floor(((i * 53) % SAMPLE_COUNT));
+    if (suppressSide[sIdx] || flyoverMask[sIdx] === 1) continue;
+    const s = samples[sIdx];
+    const side = i % 2 === 0 ? -1 : 1;
+    const dist = 12.6 + (i % 7) * 2.2;
+    const px = s.point.x + s.right.x * side * dist;
+    const pz = s.point.z + s.right.z * side * dist;
+    if (Math.hypot(px - bridgeMidSample.point.x, pz - bridgeMidSample.point.z) < 42) continue;
+    shrubSpots.push({ x: px, y: getTerrainY(px, pz), z: pz, s: 0.72 + (i % 5) * 0.16 });
+  }
+  if (shrubSpots.length > 0) {
+    const shrubGeo = new THREE.DodecahedronGeometry(0.95, 1);
+    const shrubMat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.88 });
+    const shrubInst = new THREE.InstancedMesh(shrubGeo, shrubMat, shrubSpots.length);
+    for (let k = 0; k < shrubSpots.length; k++) {
+      const sh = shrubSpots[k];
+      dummy.position.set(sh.x, sh.y + sh.s * 0.42, sh.z);
+      dummy.rotation.set(0, k * 1.13, 0);
+      dummy.scale.set(sh.s * 1.25, sh.s * 0.75, sh.s * 1.15);
+      dummy.updateMatrix();
+      shrubInst.setMatrixAt(k, dummy.matrix);
+      cTmp.setHSL(0.28 + (k % 5) * 0.018, 0.45, 0.24 + (k % 4) * 0.04);
+      shrubInst.setColorAt(k, cTmp);
+    }
+    shrubInst.computeBoundingSphere();
+    rootGroup.add(shrubInst);
   }
 
   // --- 8. POIs: POOL DEPO, HALTE/TERMINAL, RUMAH MAKAN, SPBU + BENGKEL ---
@@ -2232,6 +2406,8 @@ export function buildWorld(
     cloudGroup,
     cloudMaterial,
     lampMaterials,
+    lampConeMaterial,
+    sunShafts,
     facadeMaterials,
     pois,
     lights,
@@ -2258,6 +2434,9 @@ export function buildWorld(
     },
     dispose() {
       scene.remove(rootGroup);
+      sunShafts.dispose();
+      riverReflector?.dispose();
+      lampConeMaterial.dispose();
       rootGroup.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
           const m = obj as THREE.Mesh;

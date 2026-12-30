@@ -160,6 +160,7 @@ export const DEFAULT_AUDIO_MIXER: AudioMixerSettings = {
 
 export interface SaveData {
   money: number; // Rupiah
+  cheatUnlimitedMoney?: boolean;
   ownedBusIds: string[];
   activeBusId: string;
   busMods: Record<string, BusModState>;
@@ -330,6 +331,7 @@ export interface HudSnapshot {
   airServiceBrakeOn: boolean;
   shiftCloseDue: boolean;
   overtimeActive: boolean;
+  cheatUnlimitedMoney: boolean;
   audioMixer: AudioMixerSettings;
 }
 
@@ -831,7 +833,12 @@ export interface MissionProgressView extends MissionDef {
 }
 
 export function formatRp(amount: number): string {
+  if (!Number.isFinite(amount)) return 'Rp ∞';
   const n = Math.round(amount);
   const abs = Math.abs(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
   return n < 0 ? `−Rp ${abs}` : `Rp ${abs}`;
+}
+
+export function formatSaldo(amount: number, unlimited?: boolean): string {
+  return unlimited ? 'Rp ∞' : formatRp(amount);
 }

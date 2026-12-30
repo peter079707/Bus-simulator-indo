@@ -45,6 +45,7 @@ import {
 import {
   MUSIC_TRACKS,
   formatRp,
+  formatSaldo,
   type AudioMixerSettings,
   type BlinkerState,
   type HudSnapshot,
@@ -829,7 +830,9 @@ export function HUD({
               {hud.passengers}/{hud.capacity}
             </span>
             <span aria-hidden="true" className="text-white/20">|</span>
-            <span className="font-bold text-amber-400">{formatRp(hud.money)}</span>
+            <span className={`font-bold ${hud.cheatUnlimitedMoney ? 'text-emerald-400' : 'text-amber-400'}`}>
+              {formatSaldo(hud.money, hud.cheatUnlimitedMoney)}
+            </span>
             <span aria-hidden="true" className="text-white/20">|</span>
             <span className={hud.safetyScore < 70 ? 'text-red-400' : 'text-emerald-400'}>
               Aman {hud.safetyScore}%

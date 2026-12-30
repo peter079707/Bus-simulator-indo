@@ -21,6 +21,7 @@ export function createDefaultSave(): SaveData {
   }
   return {
     money: 950000, // Starting Rupiah capital for Riau fleet operator!
+    cheatUnlimitedMoney: false,
     ownedBusIds: ['euroline-c12', 'alpenmini-m8'],
     activeBusId: 'euroline-c12',
     busMods: modsMap,
@@ -95,6 +96,7 @@ export function loadSaveData(): SaveData {
 
     return {
       money: typeof parsed.money === 'number' && Number.isFinite(parsed.money) ? parsed.money : fallback.money,
+      cheatUnlimitedMoney: parsed.cheatUnlimitedMoney === true,
       ownedBusIds: owned,
       activeBusId: active,
       busMods: mergedMods,

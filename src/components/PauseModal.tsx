@@ -7,6 +7,7 @@ import {
   CloudRain,
   Disc,
   Gamepad2,
+  KeyRound,
   MapPin,
   Moon,
   Music,
@@ -29,6 +30,7 @@ import {
   ACHIEVEMENT_LIST,
   MUSIC_TRACKS,
   formatRp,
+  formatSaldo,
   type AudioMixerSettings,
   type HudSnapshot,
   type MissionMode,
@@ -62,6 +64,7 @@ interface PauseModalProps {
   youtubeActive: boolean;
   onResetRoad: () => void;
   onResetProgress: () => void;
+  onSubmitCheatCode: (code: string) => { ok: boolean; message: string };
 }
 
 const TIME_OPTIONS: { id: TimePreset; label: string; icon: typeof Sun }[] = [
@@ -108,8 +111,11 @@ export function PauseModal({
   youtubeActive,
   onResetRoad,
   onResetProgress,
+  onSubmitCheatCode,
 }: PauseModalProps) {
   const [routeTab, setRouteTab] = useState<MissionMode>(hud.missionMode);
+  const [cheatInput, setCheatInput] = useState('');
+  const [cheatMsg, setCheatMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const kotaCount = RIAU_ROUTE_LIST.filter((r) => r.mode === 'kota').length;
   const akapCount = RIAU_ROUTE_LIST.filter((r) => r.mode === 'akap').length;
   const filteredRoutes = RIAU_ROUTE_LIST.filter((r) => r.mode === routeTab);
@@ -167,8 +173,16 @@ export function PauseModal({
             <div className="font-mono-num text-lg font-bold text-white sm:text-xl">{hud.sessionStops}</div>
           </div>
           <div className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2.5">
-            <div className="text-[11px] text-slate-400">Saldo Kas</div>
-            <div className="font-mono-num text-lg font-bold text-amber-400 sm:text-xl">{formatRp(hud.money)}</div>
+            <div className="text-[11px] text-slate-400">
+              Saldo Kas{hud.cheatUnlimitedMoney ? ' (Cheat)' : ''}
+            </div>
+            <div
+              className={`font-mono-num text-lg font-bold sm:text-xl ${
+                hud.cheatUnlimitedMoney ? 'text-emerald-400' : 'text-amber-400'
+              }`}
+            >
+              {formatSaldo(hud.money, hud.cheatUnlimitedMoney)}
+            </div>
           </div>
         </div>
 
@@ -576,6 +590,51 @@ export function PauseModal({
             Reset Karir
           </button>
         </div>
+
+        {/* Kode Cheat Input (Desktop & Android Touch) */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!cheatInput.trim()) return;
+            const res = onSubmitCheatCode(cheatInput);
+            setCheatMsg({ ok: res.ok, text: res.message });
+            if (res.ok) setCheatInput('');
+          }}
+          className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-4"
+        >
+          <div className="flex items-center gap-1.5 text-xs font-medium text-slate-300">
+            <KeyRound size={14} className={hud.cheatUnlimitedMoney ? 'text-emerald-400' : 'text-slate-400'} />
+            <span>Kode Cheat</span>
+          </div>
+          <input
+            type="text"
+            inputMode="numeric"
+            maxLength={12}
+            value={cheatInput}
+            onChange={(e) => {
+              setCheatInput(e.target.value);
+              if (cheatMsg) setCheatMsg(null);
+            }}
+            placeholder="Ketik kode (mis. 7797)"
+            className="w-40 rounded-lg border border-white/15 bg-black/35 px-2.5 py-1.5 font-mono-num text-xs text-white placeholder-slate-500 outline-none focus:border-amber-400/70"
+          />
+          <button
+            type="submit"
+            className="cursor-pointer rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500/30"
+          >
+            OK
+          </button>
+          {hud.cheatUnlimitedMoney && (
+            <span className="font-mono-num text-[11px] font-bold text-emerald-400">
+              Unlimited Rp ∞ AKTIF
+            </span>
+          )}
+          {cheatMsg && (
+            <span className={`text-[11px] font-medium ${cheatMsg.ok ? 'text-emerald-300' : 'text-red-300'}`}>
+              {cheatMsg.text}
+            </span>
+          )}
+        </form>
 
         {/* Achievements */}
         <div className="border-t border-white/10 pt-4">
