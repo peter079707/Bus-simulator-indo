@@ -9,6 +9,7 @@ import {
   Gamepad2,
   MapPin,
   Moon,
+  Music,
   Play,
   RotateCcw,
   Route,
@@ -16,14 +17,19 @@ import {
   Sunrise,
   Sunset,
   Trophy,
+  Tv,
+  Users,
   Volume2,
   VolumeX,
   Warehouse,
+  Youtube,
 } from 'lucide-react';
 import { RIAU_ROUTE_LIST } from '../game/osrm';
 import {
   ACHIEVEMENT_LIST,
+  MUSIC_TRACKS,
   formatRp,
+  type AudioMixerSettings,
   type HudSnapshot,
   type MissionMode,
   type SaveData,
@@ -48,6 +54,12 @@ interface PauseModalProps {
   onTrafficMode: (mode: TrafficDensityMode) => void;
   onToggleManual: () => void;
   onToggleMute: () => void;
+  onSetAudioMixer: (patch: Partial<AudioMixerSettings>) => void;
+  onToggleNavVoice: () => void;
+  onToggleMusic: () => void;
+  onToggleTv: () => void;
+  onOpenYouTube: () => void;
+  youtubeActive: boolean;
   onResetRoad: () => void;
   onResetProgress: () => void;
 }
@@ -71,7 +83,7 @@ const WEATHER_OPTIONS: { id: WeatherType; label: string; icon: typeof Sun }[] = 
 const TRAFFIC_OPTIONS: { id: TrafficDensityMode; label: string; desc: string }[] = [
   { id: 'sepi', label: 'Sepi / Lancar', desc: '6 kendaraan' },
   { id: 'normal', label: 'Normal', desc: '16 kendaraan' },
-  { id: 'padat', label: 'Padat / Macet', desc: '34 kendaraan' },
+  { id: 'padat', label: 'Padat / Macet', desc: '39 kendaraan' },
 ];
 
 export function PauseModal({
@@ -88,6 +100,12 @@ export function PauseModal({
   onTrafficMode,
   onToggleManual,
   onToggleMute,
+  onSetAudioMixer,
+  onToggleNavVoice,
+  onToggleMusic,
+  onToggleTv,
+  onOpenYouTube,
+  youtubeActive,
   onResetRoad,
   onResetProgress,
 }: PauseModalProps) {
@@ -318,6 +336,210 @@ export function PauseModal({
           </div>
         </div>
 
+        {/* Audio Mixer Section */}
+        <div className="rounded-xl border border-amber-400/25 bg-white/[0.025] p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                <Volume2 size={14} className="text-amber-400" />
+                <span>Pengaturan Suara (Mixer Audio)</span>
+              </div>
+              <p className="text-[10px] text-slate-400">
+                Musik &amp; TV otomatis meredup saat asisten navigasi berbicara.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onToggleMute}
+              className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
+                muted
+                  ? 'border-red-400/50 bg-red-500/20 text-red-200'
+                  : 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+              }`}
+            >
+              {muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+              <span>{muted ? 'Suara Mati' : 'Suara Aktif'}</span>
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-[11px] text-slate-200">
+              <div className="flex justify-between font-mono-num">
+                <span>Master Volume</span>
+                <span className="text-white">{Math.round(hud.audioMixer.master * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={hud.audioMixer.master}
+                onChange={(e) => onSetAudioMixer({ master: Number(e.target.value) })}
+                className="accent-white"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-slate-200">
+              <div className="flex justify-between font-mono-num">
+                <span>Bus, Mesin &amp; Rem Angin</span>
+                <span className="text-amber-300">{Math.round(hud.audioMixer.bus * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={hud.audioMixer.bus}
+                onChange={(e) => onSetAudioMixer({ bus: Number(e.target.value) })}
+                className="accent-amber-400"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-slate-200">
+              <div className="flex items-center justify-between font-mono-num">
+                <span>Asisten Navigasi</span>
+                <button
+                  type="button"
+                  onClick={onToggleNavVoice}
+                  className={`cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold ${
+                    hud.navVoiceEnabled
+                      ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                      : 'border-white/15 bg-white/[0.05] text-slate-400'
+                  }`}
+                >
+                  {hud.navVoiceEnabled ? 'ON' : 'OFF'}
+                </button>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={hud.audioMixer.voice}
+                onChange={(e) => onSetAudioMixer({ voice: Number(e.target.value) })}
+                className="accent-emerald-400"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-slate-200">
+              <div className="flex items-center justify-between font-mono-num">
+                <span className="inline-flex items-center gap-1"><Music size={12} className="text-violet-300" /> Musik / Radio</span>
+                <button
+                  type="button"
+                  onClick={onToggleMusic}
+                  className={`cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold ${
+                    hud.musicOn
+                      ? 'border-violet-400/60 bg-violet-500/20 text-violet-200'
+                      : 'border-white/15 bg-white/[0.05] text-slate-400'
+                  }`}
+                >
+                  {hud.musicOn ? 'ON' : 'OFF'}
+                </button>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={hud.audioMixer.music}
+                onChange={(e) => onSetAudioMixer({ music: Number(e.target.value) })}
+                className="accent-violet-400"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-slate-200 sm:col-span-2">
+              <div className="flex items-center justify-between font-mono-num">
+                <span className="inline-flex items-center gap-1"><Tv size={12} className="text-cyan-300" /> Audio TV Kabin (Tombol Y)</span>
+                <button
+                  type="button"
+                  onClick={onToggleTv}
+                  className={`cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold ${
+                    hud.tvOn
+                      ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-200'
+                      : 'border-white/15 bg-white/[0.05] text-slate-400'
+                  }`}
+                >
+                  {hud.tvOn ? 'ON' : 'OFF'}
+                </button>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={hud.audioMixer.tv}
+                onChange={(e) => onSetAudioMixer({ tv: Number(e.target.value) })}
+                className="accent-cyan-400"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-slate-200">
+              <div className="flex justify-between font-mono-num">
+                <span className="inline-flex items-center gap-1"><Car size={12} className="text-orange-300" /> Lalu Lintas &amp; Kota</span>
+                <span className="text-orange-300">{Math.round((hud.audioMixer.ambience ?? 0.85) * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={hud.audioMixer.ambience ?? 0.85}
+                onChange={(e) => onSetAudioMixer({ ambience: Number(e.target.value) })}
+                className="accent-orange-400"
+              />
+            </label>
+
+            <label className="flex flex-col gap-1 text-[11px] text-slate-200">
+              <div className="flex justify-between font-mono-num">
+                <span className="inline-flex items-center gap-1"><Users size={12} className="text-pink-300" /> Suara NPC &amp; Penumpang</span>
+                <span className="text-pink-300">{Math.round((hud.audioMixer.npc ?? 0.92) * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={hud.audioMixer.npc ?? 0.92}
+                onChange={(e) => onSetAudioMixer({ npc: Number(e.target.value) })}
+                className="accent-pink-400"
+              />
+            </label>
+
+            <div className="flex flex-col gap-2 border-t border-white/10 pt-3 sm:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-slate-200">Pilih Backsound Soundtrack</span>
+                <button
+                  type="button"
+                  onClick={onOpenYouTube}
+                  className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-red-400/50 bg-red-600/25 px-3 py-1.5 text-[11px] font-bold text-red-200 hover:bg-red-600/40"
+                >
+                  <Youtube size={14} />
+                  <span>{youtubeActive ? 'YouTube Aktif · Ganti Lagu' : 'Buka Lagu YouTube'}</span>
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                {MUSIC_TRACKS.map((tr) => {
+                  const active = (hud.audioMixer.musicTrack ?? 'melayu') === tr.id;
+                  return (
+                    <button
+                      key={tr.id}
+                      type="button"
+                      onClick={() => onSetAudioMixer({ musicTrack: tr.id, musicOn: true })}
+                      className={`flex cursor-pointer flex-col items-start rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                        active
+                          ? 'border-violet-400 bg-violet-500/25 text-white'
+                          : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/10'
+                      }`}
+                    >
+                      <span className="text-[11px] font-bold">{tr.label}</span>
+                      <span className="text-[9px] text-slate-400">{tr.desc}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+
         {/* Toggles row */}
         <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-4">
           <button
@@ -385,18 +607,18 @@ export function PauseModal({
         <div className="grid grid-cols-1 gap-3 border-t border-white/10 pt-4 text-[11px] text-slate-400 md:grid-cols-3">
           <div>
             <div className="mb-1 font-semibold text-amber-300">HP & Tablet Android (Layar Sentuh)</div>
-            <p>Multi-touch aktif di semua sudut kamera: jempol kiri putar Setir / Panah, jempol kanan injak pedal REM ANGIN & GAS. Tuas Rem Angin (P), Retarder (0–3), Persneling (R · N · D / 1–6), Lampu (OFF/KOTA/DEKAT/JAUH, DIM, Kabin), serta Wiper (OFF/INT/LOW/HIGH) selalu tampil di layar.</p>
+            <p>Multi-touch aktif di semua sudut kamera. Ketuk ikon slider di kanan atas untuk geser posisi kontrol, atur ukuran, dan transparansi sesuai kenyamanan layar. Rem Angin (ON/OFF) memperlambat bus halus tanpa berhenti dadakan, sedangkan Rem Tangan (P) mengunci bus saat parkir.</p>
           </div>
           <div>
             <div className="mb-1 font-semibold text-slate-200">Kontrol Keyboard PC</div>
-            <p>K: Starter · P: Peta GPS · T: Lalu Lintas · WASD / Panah: Setir, Gas, Pedal Rem Angin · Spasi: Pintu · U: Tuas Rem Angin (P) · R: Retarder (0–3) · H: Klakson / Telolet · Z/X/B: Sein & Hazard · V: Mode Wiper · L: Mode Lampu · J: Tahan Dim · I: Lampu Kabin · C: Kamera · M: Matik/Manual · N: Netral · Q/E: Gigi · G: Garasi · F: Reset Jalur</p>
+            <p>K: Starter · P: Peta GPS · T: Lalu Lintas · WASD / Panah: Setir, Gas, Rem Kaki · Spasi: Pintu · R: Tuas Rem Angin (ON/OFF) · U: Rem Tangan (P) · Y: TV Kabin ON/OFF · H: Klakson / Telolet · Z/X/B: Sein & Hazard · V: Mode Wiper · L: Mode Lampu · J: Tahan Dim · I: Lampu Kabin · C: Kamera · M: Matik/Manual · N: Netral · Q/E: Gigi · G: Garasi · F: Reset Jalur</p>
           </div>
           <div>
             <div className="mb-1 flex items-center gap-1.5 font-semibold text-slate-200">
               <Gamepad2 size={13} className="text-amber-400" />
               <span>Kontrol Stik / Gamepad</span>
             </div>
-            <p>L3: Starter · Stik Kiri: Setir · R2/L2: Gas & Rem · ✕: Pintu · ○: Retarder · □: Klakson · △: Kamera · L1/R1: Sein / Gigi · Atas: Wiper · Bawah: Hazard · Kiri/Kanan: Gigi</p>
+            <p>L3: Starter · Stik Kiri: Setir · R2/L2: Gas & Rem · ✕: Pintu · ○: Rem Angin ON/OFF · □: Klakson · △: Kamera · L1/R1: Sein / Gigi · Atas: Wiper · Bawah: Hazard · Kiri/Kanan: Gigi</p>
           </div>
         </div>
       </div>

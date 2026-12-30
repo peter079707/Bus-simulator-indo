@@ -4,21 +4,26 @@ import {
   Bus,
   CheckCircle2,
   Clock,
+  Home,
   MapPin,
   ShieldCheck,
+  Star,
+  Sunset,
   Users,
   Wallet,
+  Warehouse,
   X,
 } from 'lucide-react';
 import { formatRp, type DailyPiketInfo, type HudSnapshot } from '../game/types';
 
 interface CeklokModalProps {
-  mode: 'in' | 'out';
+  mode: 'in' | 'out' | 'close17';
   piket: DailyPiketInfo;
   hud: HudSnapshot;
   driverName: string;
   onConfirmIn: () => void;
-  onConfirmOut: () => void;
+  onConfirmOut: (dest?: 'title' | 'room' | 'garage') => void;
+  onAcceptOvertime?: () => void;
   onClose: () => void;
 }
 
@@ -35,11 +40,14 @@ export function CeklokModal({
   driverName,
   onConfirmIn,
   onConfirmOut,
+  onAcceptOvertime,
   onClose,
 }: CeklokModalProps) {
   const safetyBonus = Math.round((hud.safetyScore / 100) * 65000);
   const totalPay = piket.baseSalaryRp + safetyBonus;
+  const netToday = hud.sessionEarnings + totalPay - hud.sessionFines;
   const clockStr = formatShiftHour(hud.clockHour);
+  const isClosing = mode === 'close17' || mode === 'out';
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/72 p-4">
@@ -47,7 +55,11 @@ export function CeklokModal({
         {/* Header */}
         <div
           className={`flex items-center justify-between border-b border-white/10 px-5 py-4 ${
-            mode === 'in' ? 'bg-amber-500/12' : 'bg-emerald-500/12'
+            mode === 'in'
+              ? 'bg-amber-500/12'
+              : mode === 'close17'
+              ? 'bg-orange-500/14'
+              : 'bg-emerald-500/12'
           }`}
         >
           <div className="flex items-center gap-3">
@@ -55,17 +67,21 @@ export function CeklokModal({
               className={`flex h-10 w-10 items-center justify-center rounded-xl border ${
                 mode === 'in'
                   ? 'border-amber-400/50 bg-amber-500/20 text-amber-300'
+                  : mode === 'close17'
+                  ? 'border-orange-400/50 bg-orange-500/20 text-orange-300'
                   : 'border-emerald-400/50 bg-emerald-500/20 text-emerald-300'
               }`}
             >
-              {mode === 'in' ? <Clock size={20} /> : <Wallet size={20} />}
+              {mode === 'in' ? <Clock size={20} /> : mode === 'close17' ? <Sunset size={20} /> : <Wallet size={20} />}
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h2 className="font-display text-lg font-bold text-white">
-                  {mode === 'in' ? 'Mesin Ceklok Kantor Pool' : 'Ceklok Out & Slip Gaji'}
-                </h2>
-              </div>
+              <h2 className="font-display text-lg font-bold text-white">
+                {mode === 'in'
+                  ? 'Mesin Ceklok Kantor Pool'
+                  : mode === 'close17'
+                  ? 'Tutup Shift 17:00 WIB'
+                  : 'Ceklok Out & Slip Gaji'}
+              </h2>
               <p className="text-xs text-slate-300">
                 Hari Kerja ke-{piket.day} · {piket.shiftLabel} · {driverName}
               </p>
@@ -92,10 +108,8 @@ export function CeklokModal({
                   <span className="font-mono-num text-2xl font-bold text-amber-300">{clockStr} WIB</span>
                 </div>
                 <div className="text-right">
-                  <span className="text-[11px] font-medium text-slate-400">Jadwal Masuk</span>
-                  <div className="font-mono-num text-sm font-semibold text-white">
-                    {formatShiftHour(piket.shiftStartHour)} WIB
-                  </div>
+                  <span className="text-[11px] font-medium text-slate-400">Jam Tutup Shift</span>
+                  <div className="font-mono-num text-sm font-semibold text-white">17:00 WIB</div>
                 </div>
               </div>
 
@@ -169,50 +183,75 @@ export function CeklokModal({
             </>
           ) : (
             <>
-              {/* Shift Completed Banner */}
-              <div className="flex items-center gap-3 rounded-xl border border-emerald-400/40 bg-emerald-500/12 px-4 py-3">
-                <CheckCircle2 size={24} className="shrink-0 text-emerald-400" />
+              {/* Shift Completed / 17:00 Closing Banner */}
+              <div
+                className={`flex items-center gap-3 rounded-xl border px-4 py-3 ${
+                  mode === 'close17'
+                    ? 'border-orange-400/45 bg-orange-500/12'
+                    : 'border-emerald-400/40 bg-emerald-500/12'
+                }`}
+              >
+                {mode === 'close17' ? (
+                  <Sunset size={24} className="shrink-0 text-orange-300" />
+                ) : (
+                  <CheckCircle2 size={24} className="shrink-0 text-emerald-400" />
+                )}
                 <div>
-                  <div className="text-sm font-bold text-emerald-200">
-                    Target Piket Hari ke-{piket.day} Tercapai!
+                  <div className={`text-sm font-bold ${mode === 'close17' ? 'text-orange-200' : 'text-emerald-200'}`}>
+                    {mode === 'close17'
+                      ? `Jam ${clockStr} WIB — Waktunya Tutup Operasional!`
+                      : `Target Piket Hari ke-${piket.day} Tercapai!`}
                   </div>
                   <div className="text-xs text-slate-300">
-                    Rute: {piket.routeTitle} · Ceklok In {hud.ceklokTime || clockStr}
+                    Rute: {piket.routeTitle} · Ceklok In {hud.ceklokTime || '06:30'} → Pulang {clockStr}
                   </div>
                 </div>
               </div>
 
-              {/* Work Metrics */}
-              <div className="grid grid-cols-3 gap-2">
-                <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3 text-center">
-                  <MapPin size={15} className="mx-auto text-amber-300" />
-                  <div className="mt-1 font-mono-num text-base font-bold text-white">
+              {/* Daily Metrics */}
+              <div className="grid grid-cols-4 gap-2">
+                <div className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 text-center">
+                  <MapPin size={14} className="mx-auto text-amber-300" />
+                  <div className="mt-1 font-mono-num text-sm font-bold text-white">
                     {hud.piketStopsDone}/{hud.piketStopsGoal}
                   </div>
-                  <div className="text-[10px] text-slate-400">Halte Selesai</div>
+                  <div className="text-[9.5px] text-slate-400">Halte</div>
                 </div>
-                <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3 text-center">
-                  <ShieldCheck size={15} className="mx-auto text-emerald-300" />
-                  <div className="mt-1 font-mono-num text-base font-bold text-emerald-300">
+                <div className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 text-center">
+                  <ShieldCheck size={14} className="mx-auto text-emerald-300" />
+                  <div className="mt-1 font-mono-num text-sm font-bold text-emerald-300">
                     {hud.safetyScore}%
                   </div>
-                  <div className="text-[10px] text-slate-400">Skor Aman</div>
+                  <div className="text-[9.5px] text-slate-400">Aman</div>
                 </div>
-                <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3 text-center">
-                  <Wallet size={15} className="mx-auto text-sky-300" />
-                  <div className="mt-1 font-mono-num text-sm font-bold text-sky-300">
+                <div className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 text-center">
+                  <Star size={14} className="mx-auto fill-amber-400 text-amber-400" />
+                  <div className="mt-1 font-mono-num text-sm font-bold text-amber-300">
+                    {hud.poRating.toFixed(1)}
+                  </div>
+                  <div className="text-[9.5px] text-slate-400">Rating</div>
+                </div>
+                <div className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 text-center">
+                  <Wallet size={14} className="mx-auto text-sky-300" />
+                  <div className="mt-1 font-mono-num text-[11px] font-bold text-sky-300">
                     {formatRp(hud.sessionEarnings)}
                   </div>
-                  <div className="text-[10px] text-slate-400">Ongkos Tiket</div>
+                  <div className="text-[9.5px] text-slate-400">Tiket</div>
                 </div>
               </div>
 
-              {/* Salary Breakdown */}
+              {/* Warung-Simulator-Style Daily Closing Financial Recap */}
               <div className="space-y-2 rounded-xl border border-white/12 bg-white/[0.03] p-4 text-sm">
+                <div className="flex justify-between text-slate-300">
+                  <span>Ongkos Tiket Hari Ini</span>
+                  <span className="font-mono-num font-semibold text-sky-300">
+                    +{formatRp(hud.sessionEarnings)}
+                  </span>
+                </div>
                 <div className="flex justify-between text-slate-300">
                   <span>Gaji Pokok Shift</span>
                   <span className="font-mono-num font-semibold text-white">
-                    {formatRp(piket.baseSalaryRp)}
+                    +{formatRp(piket.baseSalaryRp)}
                   </span>
                 </div>
                 <div className="flex justify-between text-slate-300">
@@ -221,39 +260,81 @@ export function CeklokModal({
                     +{formatRp(safetyBonus)}
                   </span>
                 </div>
+                <div className="flex justify-between text-slate-300">
+                  <span>Total Denda</span>
+                  <span className="font-mono-num font-semibold text-red-400">
+                    −{formatRp(hud.sessionFines)}
+                  </span>
+                </div>
                 <div className="flex justify-between border-t border-white/10 pt-2 text-base font-bold">
-                  <span className="text-white">Total Diterima</span>
+                  <span className="text-white">Gaji + Bonus Diterima</span>
                   <span className="font-mono-num text-amber-300">{formatRp(totalPay)}</span>
                 </div>
+                <div className="flex justify-between text-xs text-slate-400">
+                  <span>Total Bersih Hari Ini</span>
+                  <span className={`font-mono-num font-semibold ${netToday >= 0 ? 'text-emerald-300' : 'text-red-300'}`}>
+                    {formatRp(netToday)}
+                  </span>
+                </div>
                 <div className="pt-1 text-[11px] text-slate-400">
-                  +120 XP Karier · Stres sopir berkurang −18% setelah pulang dinas.
+                  +120 XP Karier · Stres sopir berkurang −18% · Besok mulai pukul 06:30 WIB.
                 </div>
               </div>
             </>
           )}
         </div>
 
-        {/* Footer CTA */}
+        {/* Footer CTAs */}
         <div className="border-t border-white/10 bg-black/25 px-5 py-3.5">
           {mode === 'in' ? (
             <button
               type="button"
               onClick={onConfirmIn}
-              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-sm font-bold text-slate-950 shadow-lg transition-transform hover:bg-amber-400 active:scale-[0.99]"
+              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-sm font-bold text-slate-950 shadow-lg transition-all hover:bg-amber-400 active:scale-[0.99]"
             >
               <BadgeCheck size={18} />
               <span>Ceklok In &amp; Mulai Tugas Piket</span>
             </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onConfirmOut}
-              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-bold text-slate-950 shadow-lg transition-transform hover:bg-emerald-400 active:scale-[0.99]"
-            >
-              <Wallet size={18} />
-              <span>Terima Gaji &amp; Lanjut Hari ke-{piket.day + 1}</span>
-            </button>
-          )}
+          ) : isClosing ? (
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => onConfirmOut('room')}
+                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-bold text-slate-950 shadow-lg transition-all hover:bg-emerald-400 active:scale-[0.99]"
+              >
+                <Home size={17} />
+                <span>Ceklok Pulang &amp; ke Mes PO (Hari ke-{piket.day + 1})</span>
+              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => onConfirmOut('garage')}
+                  className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-sky-400/40 bg-sky-500/15 px-3 py-2.5 text-xs font-bold text-sky-200 transition-colors hover:bg-sky-500/25"
+                >
+                  <Warehouse size={14} />
+                  <span>Pulang &amp; ke Garasi</span>
+                </button>
+                {onAcceptOvertime ? (
+                  <button
+                    type="button"
+                    onClick={onAcceptOvertime}
+                    className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-500/15 px-3 py-2.5 text-xs font-bold text-amber-200 transition-colors hover:bg-amber-500/25"
+                  >
+                    <Clock size={14} />
+                    <span>Lanjut Lembur</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onConfirmOut('title')}
+                    className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-white/[0.06] px-3 py-2.5 text-xs font-bold text-slate-200 transition-colors hover:bg-white/10"
+                  >
+                    <span>Selesai Hari</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : null}
         </div>
       </div>
     </div>

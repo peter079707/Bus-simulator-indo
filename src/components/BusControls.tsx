@@ -8,10 +8,12 @@ import {
   DoorClosed,
   DoorOpen,
   Lightbulb,
+  Music,
   Power,
   RotateCcw,
   Sun,
   TriangleAlert,
+  Tv,
   Wind,
   Zap,
 } from 'lucide-react';
@@ -25,7 +27,7 @@ export interface TouchPedalHandlers {
   onContextMenu: (e: ReactMouseEvent<HTMLElement>) => void;
 }
 
-/** Realistic vertical pneumatic parking / air-brake lever (Tuas Rem Angin) */
+/** Realistic vertical parking handbrake lever (Rem Tangan / P) */
 export function AirBrakeLever({
   engaged,
   airBar,
@@ -44,9 +46,9 @@ export function AirBrakeLever({
     <button
       type="button"
       onClick={onToggle}
-      title="Tuas Rem Angin / Parkir (U) — Tarik untuk mengunci, tekan untuk melepas"
-      className={`group flex shrink-0 cursor-pointer items-center gap-2 rounded-xl border transition-colors ${
-        compact ? 'px-2 py-1.5' : 'px-2.5 py-2'
+      title="Rem Tangan / Parkir (U) — Tarik untuk mengunci bus saat berhenti"
+      className={`group flex shrink-0 cursor-pointer items-center gap-2 rounded-xl border transition-all duration-150 active:scale-[0.98] ${
+        compact ? 'px-2.5 py-1.5' : 'px-3 py-2'
       } ${
         engaged
           ? 'border-red-400/80 bg-red-950/92 text-red-100 shadow-lg shadow-red-900/40'
@@ -55,11 +57,11 @@ export function AirBrakeLever({
           : 'border-white/15 bg-[#0b1118]/92 text-slate-200 hover:border-sky-400/50'
       }`}
     >
-      {/* Physical vertical lever slot & sliding red pneumatic knob */}
+      {/* Physical vertical lever slot & sliding red parking knob */}
       <div className="relative flex h-12 w-6 shrink-0 flex-col items-center justify-between rounded-md border border-white/15 bg-black/70 py-1">
         <div className="h-8 w-1 rounded-full bg-white/15" />
         <div
-          className={`absolute left-1/2 h-4 w-5 -translate-x-1/2 rounded border transition-transform duration-150 ${
+          className={`absolute left-1/2 h-4 w-5 -translate-x-1/2 rounded border transition-all duration-200 ease-out ${
             engaged
               ? 'top-1 border-red-200 bg-gradient-to-b from-red-400 to-red-700 shadow-md shadow-red-500/40'
               : 'bottom-1 border-sky-200/80 bg-gradient-to-b from-slate-300 to-slate-500 shadow-sm'
@@ -77,16 +79,16 @@ export function AirBrakeLever({
             P
           </span>
           <span className="whitespace-nowrap text-[11px] font-bold">
-            {compact ? 'Angin' : 'Tuas Rem'}
+            {compact ? 'Tangan' : 'Rem Tangan'}
           </span>
         </div>
         <span className={`text-[10px] font-semibold ${engaged ? 'text-red-300' : 'text-emerald-300'}`}>
-          {engaged ? 'DITARIK' : 'LEPAS'}
+          {engaged ? 'TERKUNCI' : 'LEPAS'}
         </span>
         <div className="mt-1 flex items-center gap-1.5">
           <div className="h-1.5 w-11 overflow-hidden rounded-full bg-black/60">
             <div
-              className={`h-full transition-all duration-150 ${
+              className={`h-full transition-all duration-200 ease-out ${
                 engaged ? 'bg-red-400' : lowAir ? 'bg-amber-400' : 'bg-sky-400'
               }`}
               style={{ width: `${Math.max(4, Math.min(100, airPressure))}%` }}
@@ -99,47 +101,86 @@ export function AirBrakeLever({
   );
 }
 
-/** Realistic 4-notch exhaust / retarder brake lever (0 / 1 / 2 / 3) */
+/** Prominent ON/OFF Tuas Rem Angin (Exhaust / Pneumatic Brake) — slows bus smoothly without slamming! */
 export function RetarderLever({
   level,
   onSetLevel,
+  onToggle,
   compact = false,
 }: {
   level: RetarderLevel;
   onSetLevel: (lvl: RetarderLevel) => void;
+  onToggle?: () => void;
   compact?: boolean;
 }) {
+  const isOn = level > 0;
+  const handleToggle = () => {
+    if (onToggle) onToggle();
+    else onSetLevel(isOn ? 0 : 2);
+  };
   return (
     <div
-      className={`flex shrink-0 flex-col gap-1 rounded-xl border border-white/15 bg-[#0b1118]/92 ${
-        compact ? 'px-1.5 py-1' : 'px-2 py-1.5'
+      className={`flex shrink-0 flex-col gap-1.5 rounded-xl border transition-all duration-150 ${
+        compact ? 'px-2 py-1.5' : 'px-2.5 py-2'
+      } ${
+        isOn
+          ? 'border-sky-400/80 bg-[#0d2236]/95 shadow-lg shadow-sky-900/40'
+          : 'border-white/15 bg-[#0b1118]/92'
       }`}
-      title="Tuas Retarder / Rem Mesin (R) — Tahan laju bus di turunan tanpa menguras angin"
+      title="Tuas Rem Angin ON/OFF (R) — Perlambat laju bus dengan halus tanpa berhenti mendadak"
     >
-      <div className="flex items-center justify-between gap-2 text-[9px] font-bold text-slate-300">
-        <span className="flex items-center gap-1">
-          <Wind size={11} className={level > 0 ? 'text-amber-400' : 'text-slate-400'} />
-          RET
-        </span>
-        <span className={`font-mono-num ${level > 0 ? 'text-amber-300' : 'text-slate-500'}`}>
-          {level === 0 ? 'OFF' : `T${level}`}
-        </span>
-      </div>
-      <div className="flex items-center gap-0.5">
-        {([0, 1, 2, 3] as RetarderLevel[]).map((n) => (
+      <button
+        type="button"
+        onClick={handleToggle}
+        className="flex cursor-pointer items-center justify-between gap-2 text-left transition-transform active:scale-[0.97]"
+      >
+        <div className="flex items-center gap-1.5">
+          <span
+            className={`flex h-6 w-6 items-center justify-center rounded-lg border transition-all duration-150 ${
+              isOn
+                ? 'border-sky-300 bg-sky-500/35 text-sky-100'
+                : 'border-white/15 bg-white/[0.06] text-slate-300'
+            }`}
+          >
+            <Wind size={13} />
+          </span>
+          <div className="flex flex-col leading-tight">
+            <span className="whitespace-nowrap text-[11px] font-bold text-white">Rem Angin</span>
+            <span className={`text-[9px] font-semibold ${isOn ? 'text-sky-300' : 'text-slate-400'}`}>
+              {isOn ? `AKTIF · T${level}` : 'NONAKTIF'}
+            </span>
+          </div>
+        </div>
+        {/* Big tactile ON / OFF lever pill */}
+        <div
+          className={`relative flex h-6 w-11 shrink-0 items-center rounded-full border p-0.5 transition-all duration-200 ease-out ${
+            isOn
+              ? 'border-sky-300 bg-sky-500/40 justify-end'
+              : 'border-white/20 bg-black/50 justify-start'
+          }`}
+        >
+          <span
+            className={`h-4 w-4 rounded-full shadow transition-all duration-200 ease-out ${
+              isOn ? 'bg-sky-200' : 'bg-slate-400'
+            }`}
+          />
+        </div>
+      </button>
+
+      {/* Fine strength selector when active or compact quick pick */}
+      <div className="flex items-center gap-1">
+        {([1, 2, 3] as RetarderLevel[]).map((n) => (
           <button
             key={n}
             type="button"
-            onClick={() => onSetLevel(n)}
-            className={`h-6 w-6 cursor-pointer rounded border font-mono-num text-[10px] font-bold transition-colors ${
+            onClick={() => onSetLevel(level === n ? 0 : n)}
+            className={`h-5 flex-1 cursor-pointer rounded border font-mono-num text-[9px] font-bold transition-all duration-150 ${
               level === n
-                ? n === 0
-                  ? 'border-white/30 bg-white/15 text-white'
-                  : 'border-amber-400 bg-amber-500/35 text-amber-100'
-                : 'border-white/10 bg-white/[0.03] text-slate-400 hover:bg-white/10 hover:text-white'
+                ? 'border-sky-300 bg-sky-500/40 text-white'
+                : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/10 hover:text-white'
             }`}
           >
-            {n}
+            T{n}
           </button>
         ))}
       </div>
@@ -168,14 +209,14 @@ export function PedalCluster({
 
   return (
     <div className="flex items-end gap-2">
-      {/* REM ANGIN / SERVICE BRAKE PEDAL */}
+      {/* REM KAKI / SERVICE BRAKE PEDAL */}
       <button
         type="button"
         {...brakeHandlers}
-        aria-label="Pedal Rem Angin"
-        title="Pedal Rem Angin (S / Panah Bawah) — Tahan untuk mengerem halus"
-        className={`relative flex touch-none select-none cursor-pointer flex-col items-center justify-between overflow-hidden rounded-xl border-2 text-white shadow-2xl transition-colors ${
-          compact ? 'h-20 w-[4.25rem] pb-2 pt-2' : 'h-24 w-[4.75rem] pb-2.5 pt-2.5'
+        aria-label="Pedal Rem"
+        title="Pedal Rem (S / Panah Bawah) — Tahan untuk mengerem halus"
+        className={`relative flex touch-none select-none cursor-pointer flex-col items-center justify-between overflow-hidden rounded-xl border-2 text-white shadow-2xl transition-all duration-100 ease-out ${
+          compact ? 'h-24 w-[4.75rem] pb-2 pt-2' : 'h-28 w-[5.25rem] pb-2.5 pt-2.5'
         } ${
           bDepth > 0.1 || airBrakeLocked
             ? 'border-red-300 bg-gradient-to-b from-red-700 to-red-950'
@@ -192,9 +233,9 @@ export function PedalCluster({
           <span className="h-1.5 w-full rounded-full bg-red-200/25" />
         </div>
         <div className="flex flex-col items-center leading-tight">
-          <span className="text-[11px] font-extrabold tracking-wide">REM</span>
-          <span className="text-[8px] font-semibold text-red-200/80">
-            {bDepth > 0.1 ? `${Math.round(bDepth * 100)}%` : 'ANGIN'}
+          <span className="text-[12px] font-extrabold tracking-wide">REM</span>
+          <span className="text-[8.5px] font-semibold text-red-200/80">
+            {bDepth > 0.1 ? `${Math.round(bDepth * 100)}%` : 'KAKI'}
           </span>
         </div>
       </button>
@@ -205,8 +246,8 @@ export function PedalCluster({
         {...gasHandlers}
         aria-label="Pedal Gas"
         title="Pedal Gas (W / Panah Atas) — Tahan untuk melaju"
-        className={`relative flex touch-none select-none cursor-pointer flex-col items-center justify-between overflow-hidden rounded-xl border-2 text-white shadow-2xl transition-colors ${
-          compact ? 'h-24 w-[4.25rem] pb-2 pt-2' : 'h-28 w-[4.75rem] pb-2.5 pt-2.5'
+        className={`relative flex touch-none select-none cursor-pointer flex-col items-center justify-between overflow-hidden rounded-xl border-2 text-white shadow-2xl transition-all duration-100 ease-out ${
+          compact ? 'h-28 w-[4.75rem] pb-2 pt-2' : 'h-32 w-[5.25rem] pb-2.5 pt-2.5'
         } ${
           gDepth > 0.1
             ? 'border-emerald-300 bg-gradient-to-b from-emerald-700 to-emerald-950'
@@ -223,8 +264,8 @@ export function PedalCluster({
           <span className="h-1.5 w-full rounded-full bg-emerald-200/20" />
         </div>
         <div className="flex flex-col items-center leading-tight">
-          <span className="text-[11px] font-extrabold tracking-wide">GAS</span>
-          <span className="text-[8px] font-semibold text-emerald-200/80">
+          <span className="text-[12px] font-extrabold tracking-wide">GAS</span>
+          <span className="text-[8.5px] font-semibold text-emerald-200/80">
             {gDepth > 0.1 ? `${Math.round(gDepth * 100)}%` : 'MAJU'}
           </span>
         </div>
@@ -258,6 +299,8 @@ export function DashboardSwitchboard({
   onSetHighBeamFlash,
   onToggleCabinLight,
   onCycleWiperMode,
+  onToggleTv,
+  onToggleMusic,
   onSetHorn,
   onCycleCamera,
   onToggleSteerMode,
@@ -274,6 +317,8 @@ export function DashboardSwitchboard({
   onSetHighBeamFlash: (active: boolean) => void;
   onToggleCabinLight: () => void;
   onCycleWiperMode: () => void;
+  onToggleTv?: () => void;
+  onToggleMusic?: () => void;
   onSetHorn: (active: boolean) => void;
   onCycleCamera: () => void;
   onToggleSteerMode: () => void;
@@ -404,6 +449,40 @@ export function DashboardSwitchboard({
         <CloudRain size={isVert ? 14 : 13} />
         <span className="whitespace-nowrap font-mono-num">{WIPER_LABEL[hud.wiperMode]}</span>
       </button>
+
+      {/* TV Kabin ON/OFF (with audio!) */}
+      {onToggleTv && (
+        <button
+          type="button"
+          onClick={onToggleTv}
+          title="Nyalakan / Matikan TV & Audio Kabin (Y)"
+          className={`${btnBase} ${
+            hud.tvOn
+              ? 'border-cyan-300 bg-cyan-500/25 text-cyan-100'
+              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+          }`}
+        >
+          <Tv size={isVert ? 14 : isGrid ? 12 : 12} />
+          <span className="whitespace-nowrap">{hud.tvOn ? 'TV ON' : 'TV'}</span>
+        </button>
+      )}
+
+      {/* Musik / Radio Kabin ON/OFF */}
+      {onToggleMusic && (
+        <button
+          type="button"
+          onClick={onToggleMusic}
+          title="Nyalakan / Matikan Musik Radio Kabin"
+          className={`${btnBase} ${
+            hud.musicOn
+              ? 'border-violet-300 bg-violet-500/25 text-violet-100'
+              : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+          }`}
+        >
+          <Music size={isVert ? 14 : isGrid ? 12 : 12} />
+          <span className="whitespace-nowrap">{hud.musicOn ? 'MUS ON' : 'Musik'}</span>
+        </button>
+      )}
 
       {/* Sein Kiri / Hazard / Sein Kanan */}
       <div

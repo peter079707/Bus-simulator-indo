@@ -524,8 +524,11 @@ export function buildBusModel(
   extGroup.add(rearDiffuser);
 
   // Rear chrome exhaust tailpipe (source of animated diesel puffs!)
-  const exhaustLocalPos = new THREE.Vector3(W * 0.3, 0.44, rearZ - 0.16);
-  if (spec.fuelType === 'diesel') {
+  const isArticulated = spec.type === 'articulated' && Boolean(spec.trailerLength);
+  const exhaustLocalPos = isArticulated
+    ? new THREE.Vector3(W * 0.3, 0.44, -(spec.trailerLength ?? 0) - 0.16)
+    : new THREE.Vector3(W * 0.3, 0.44, rearZ - 0.16);
+  if (spec.fuelType === 'diesel' && !isArticulated) {
     const pipe = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.095, 0.46, 12), chromeMat);
     pipe.rotation.x = Math.PI / 2 - 0.16;
     pipe.position.set(exhaustLocalPos.x, exhaustLocalPos.y + 0.04, rearZ - 0.04);
@@ -920,6 +923,13 @@ export function buildBusModel(
       makeWheel(-W / 2 + 0.04, -TL + 1.8, false, trailerRoot),
       makeWheel(W / 2 - 0.04, -TL + 1.8, false, trailerRoot),
     ];
+
+    if (spec.fuelType === 'diesel') {
+      const tPipe = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.095, 0.46, 12), chromeMat);
+      tPipe.rotation.x = Math.PI / 2 - 0.16;
+      tPipe.position.set(exhaustLocalPos.x, exhaustLocalPos.y + 0.04, -TL - 0.04);
+      trailerBody.add(tPipe);
+    }
   }
 
   return {

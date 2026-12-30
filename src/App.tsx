@@ -9,6 +9,7 @@ import { MissionModal } from './components/MissionModal';
 import { PauseModal } from './components/PauseModal';
 import { OfflineIndicator } from './components/PWAInstall';
 import { TitleScreen } from './components/TitleScreen';
+import { YouTubePlayerModal, type YouTubeTrack } from './components/YouTubePlayerModal';
 import { TrayekEropaEngine } from './game/engine';
 import { buildDailyPiket } from './game/piket';
 import { createDefaultSave } from './game/storage';
@@ -29,8 +30,11 @@ export default function App() {
   const [roomOpen, setRoomOpen] = useState(false);
   const [miniGameOpen, setMiniGameOpen] = useState(false);
   const [missionsOpen, setMissionsOpen] = useState(false);
-  const [ceklokMode, setCeklokMode] = useState<null | 'in' | 'out'>(null);
+  const [ceklokMode, setCeklokMode] = useState<null | 'in' | 'out' | 'close17'>(null);
   const [mapData, setMapData] = useState<GpsMapData | null>(null);
+  const [ytOpen, setYtOpen] = useState(false);
+  const [ytMinimized, setYtMinimized] = useState(false);
+  const [ytTrack, setYtTrack] = useState<YouTubeTrack | null>(null);
 
   const dailyPiket = useMemo(
     () => buildDailyPiket(save.shiftDay, save.level, save.lastPiketRouteId),
@@ -76,6 +80,18 @@ export default function App() {
     const id = window.setInterval(refreshMapData, 400);
     return () => window.clearInterval(id);
   }, [mapOpen, mode, refreshMapData]);
+
+  // Auto-open Warung-Simulator-style 17:00 daily shift closing modal
+  useEffect(() => {
+    if (mode === 'playing' && hud?.shiftCloseDue && ceklokMode === null) {
+      setCeklokMode('close17');
+    }
+  }, [mode, hud?.shiftCloseDue, ceklokMode]);
+
+  // Pause procedural soundtrack automatically while a YouTube song is active
+  useEffect(() => {
+    engineRef.current?.setExternalMusicActive(!!ytTrack);
+  }, [ytTrack]);
 
   const openMode = useCallback((next: GameMode, mission?: MissionMode, routeId?: string) => {
     if (next !== 'playing') {
@@ -133,6 +149,11 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (ytOpen) {
+          setYtOpen(false);
+          if (ytTrack) setYtMinimized(true);
+          return;
+        }
         if (missionsOpen) {
           setMissionsOpen(false);
           return;
@@ -165,7 +186,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [mode, mapOpen, roomOpen, miniGameOpen, ceklokMode, missionsOpen, openMode, openMap, closeMap]);
+  }, [mode, mapOpen, roomOpen, miniGameOpen, ceklokMode, missionsOpen, ytOpen, ytTrack, openMode, openMap, closeMap]);
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#0b1118]">
@@ -230,6 +251,14 @@ export default function App() {
           onRest={(isRm) => engineRef.current?.restAndSleep(isRm)}
           onWheelSteer={handleWheelSteer}
           onToggleSteerMode={handleToggleSteerMode}
+          onToggleTv={() => engineRef.current?.toggleCabinTv()}
+          onToggleMusic={() => engineRef.current?.toggleMusic()}
+          onSetAudioMixer={(patch) => engineRef.current?.setAudioMixer(patch)}
+          onOpenYouTube={() => {
+            setYtMinimized(false);
+            setYtOpen(true);
+          }}
+          youtubeActive={!!ytTrack}
           onTouchControl={handleTouchControl}
         />
       )}
@@ -255,7 +284,7 @@ export default function App() {
         />
       )}
 
-      {/* Kantor Pool Ceklok In / Slip Gaji Modal */}
+      {/* Kantor Pool Ceklok In / Tutup Shift 17:00 / Slip Gaji Modal */}
       {mode === 'playing' && ceklokMode && hud && (
         <CeklokModal
           mode={ceklokMode}
@@ -266,11 +295,20 @@ export default function App() {
             engineRef.current?.ceklokInToday();
             setCeklokMode(null);
           }}
-          onConfirmOut={() => {
+          onConfirmOut={(dest) => {
             engineRef.current?.completeShiftAndNextDay();
             setCeklokMode(null);
+            if (dest === 'room') setRoomOpen(true);
+            else if (dest === 'garage') openMode('garage');
           }}
-          onClose={() => setCeklokMode(null)}
+          onAcceptOvertime={() => {
+            engineRef.current?.acceptOvertime();
+            setCeklokMode(null);
+          }}
+          onClose={() => {
+            engineRef.current?.dismissShiftClose();
+            setCeklokMode(null);
+          }}
         />
       )}
 
@@ -349,10 +387,35 @@ export default function App() {
           onTrafficMode={(t) => engineRef.current?.setTrafficMode(t)}
           onToggleManual={() => engineRef.current?.toggleManualGear()}
           onToggleMute={() => engineRef.current?.toggleMute()}
+          onSetAudioMixer={(patch) => engineRef.current?.setAudioMixer(patch)}
+          onToggleNavVoice={() => engineRef.current?.toggleNavVoice()}
+          onToggleMusic={() => engineRef.current?.toggleMusic()}
+          onToggleTv={() => engineRef.current?.toggleCabinTv()}
+          onOpenYouTube={() => {
+            setYtMinimized(false);
+            setYtOpen(true);
+          }}
+          youtubeActive={!!ytTrack}
           onResetRoad={() => engineRef.current?.resetBusOnRoad()}
           onResetProgress={() => engineRef.current?.resetProgress()}
         />
       )}
+      {/* In-App YouTube Song Picker & Floating Mini Player */}
+      <YouTubePlayerModal
+        open={ytOpen}
+        minimized={ytMinimized}
+        currentTrack={ytTrack}
+        onSelectTrack={(track) => setYtTrack(track)}
+        onMinimize={(mini) => {
+          setYtMinimized(mini);
+          if (mini) setYtOpen(false);
+          else setYtOpen(true);
+        }}
+        onCloseModal={() => {
+          setYtOpen(false);
+          if (ytTrack) setYtMinimized(true);
+        }}
+      />
       <OfflineIndicator />
     </div>
   );

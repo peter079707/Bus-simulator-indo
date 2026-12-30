@@ -22,6 +22,8 @@ import {
   Map,
   MapPin,
   MessageCircle,
+  Move,
+  Music,
   Navigation,
   Pause,
   Power,
@@ -38,9 +40,12 @@ import {
   Wallet,
   Warehouse,
   Wrench,
+  Youtube,
 } from 'lucide-react';
 import {
+  MUSIC_TRACKS,
   formatRp,
+  type AudioMixerSettings,
   type BlinkerState,
   type HudSnapshot,
   type LightMode,
@@ -101,10 +106,16 @@ interface HUDProps {
   onRest: (isRm: boolean) => void;
   onWheelSteer: (val: number) => void;
   onToggleSteerMode: () => void;
+  onToggleTv: () => void;
+  onToggleMusic: () => void;
+  onSetAudioMixer: (patch: Partial<AudioMixerSettings>) => void;
+  onOpenYouTube: () => void;
+  youtubeActive: boolean;
   onTouchControl: (c: 'left' | 'right' | 'gas' | 'brake', active: boolean) => void;
 }
 
 type HudLayoutPreset = 'kokpit' | 'minimal' | 'bawah';
+type HudClusterKey = 'switchboard' | 'console' | 'steer' | 'pedals' | 'speedo';
 
 interface HudLayoutPrefs {
   preset: HudLayoutPreset;
@@ -112,7 +123,16 @@ interface HudLayoutPrefs {
   dashScale: number;
   pedalScale: number;
   opacity: number;
+  offsets: Record<HudClusterKey, { x: number; y: number }>;
 }
+
+const DEFAULT_OFFSETS: Record<HudClusterKey, { x: number; y: number }> = {
+  switchboard: { x: 0, y: 0 },
+  console: { x: 0, y: 0 },
+  steer: { x: 0, y: 0 },
+  pedals: { x: 0, y: 0 },
+  speedo: { x: 0, y: 0 },
+};
 
 interface DeviceHudProfile {
   label: string;
@@ -148,9 +168,9 @@ function detectDeviceHudProfile(): DeviceHudProfile {
     const tight = h < 395 || w < 680;
     return {
       label: tight ? 'HP Landscape Kecil' : 'HP Landscape',
-      dashScale: tight ? 0.72 : 0.78,
-      pedalScale: tight ? 0.78 : 0.84,
-      miniMapPx: 92,
+      dashScale: tight ? 0.88 : 0.96,
+      pedalScale: tight ? 0.96 : 1.06,
+      miniMapPx: 96,
       isCoarse: coarse,
       isShortScreen: true,
     };
@@ -159,9 +179,9 @@ function detectDeviceHudProfile(): DeviceHudProfile {
     if (w < 400) {
       return {
         label: 'HP Portrait Kecil',
-        dashScale: 0.74,
-        pedalScale: 0.78,
-        miniMapPx: 92,
+        dashScale: 0.9,
+        pedalScale: 0.98,
+        miniMapPx: 96,
         isCoarse: true,
         isShortScreen: h < 560,
       };
@@ -169,18 +189,18 @@ function detectDeviceHudProfile(): DeviceHudProfile {
     if (w < 640) {
       return {
         label: 'HP Portrait',
-        dashScale: 0.8,
-        pedalScale: 0.84,
-        miniMapPx: 100,
+        dashScale: 0.96,
+        pedalScale: 1.06,
+        miniMapPx: 106,
         isCoarse: true,
         isShortScreen: h < 560,
       };
     }
     return {
       label: 'Tablet Portrait',
-      dashScale: 0.92,
-      pedalScale: 0.96,
-      miniMapPx: 118,
+      dashScale: 1.04,
+      pedalScale: 1.12,
+      miniMapPx: 122,
       isCoarse: true,
       isShortScreen: false,
     };
@@ -188,9 +208,9 @@ function detectDeviceHudProfile(): DeviceHudProfile {
   if (coarse) {
     return {
       label: w < 1080 ? 'Tablet Kecil' : 'Tablet Landscape',
-      dashScale: w < 1080 ? 0.88 : 0.96,
-      pedalScale: w < 1080 ? 0.92 : 1.0,
-      miniMapPx: w < 1080 ? 112 : 126,
+      dashScale: w < 1080 ? 0.98 : 1.06,
+      pedalScale: w < 1080 ? 1.06 : 1.14,
+      miniMapPx: w < 1080 ? 116 : 128,
       isCoarse: true,
       isShortScreen,
     };
@@ -198,9 +218,9 @@ function detectDeviceHudProfile(): DeviceHudProfile {
   if (w < 1280) {
     return {
       label: 'Laptop Kecil',
-      dashScale: 0.88,
-      pedalScale: 0.9,
-      miniMapPx: 116,
+      dashScale: 0.96,
+      pedalScale: 1.02,
+      miniMapPx: 118,
       isCoarse: false,
       isShortScreen: h < 560,
     };
@@ -208,31 +228,46 @@ function detectDeviceHudProfile(): DeviceHudProfile {
   if (w >= 1600 && h >= 860) {
     return {
       label: 'Monitor Lebar',
-      dashScale: 1.04,
-      pedalScale: 1.04,
-      miniMapPx: 140,
+      dashScale: 1.12,
+      pedalScale: 1.14,
+      miniMapPx: 142,
       isCoarse: false,
       isShortScreen: false,
     };
   }
   return {
     label: 'Desktop / Laptop',
-    dashScale: 0.96,
-    pedalScale: 0.98,
-    miniMapPx: 126,
+    dashScale: 1.02,
+    pedalScale: 1.06,
+    miniMapPx: 128,
     isCoarse: false,
     isShortScreen,
   };
 }
 
-const HUD_PREFS_KEY = 'trayek_riau_hud_layout_v2';
+const HUD_PREFS_KEY = 'trayek_riau_hud_layout_v3';
 const DEFAULT_HUD_PREFS: HudLayoutPrefs = {
   preset: 'kokpit',
   autoScale: true,
-  dashScale: 0.94,
-  pedalScale: 1.0,
-  opacity: 0.96,
+  dashScale: 1.02,
+  pedalScale: 1.1,
+  opacity: 0.94,
+  offsets: {
+    switchboard: { x: 0, y: 0 },
+    console: { x: 0, y: 0 },
+    steer: { x: 0, y: 0 },
+    pedals: { x: 0, y: 0 },
+    speedo: { x: 0, y: 0 },
+  },
 };
+
+function clampOffset(o: unknown): { x: number; y: number } {
+  if (!o || typeof o !== 'object') return { x: 0, y: 0 };
+  const rec = o as { x?: unknown; y?: unknown };
+  const x = typeof rec.x === 'number' && Number.isFinite(rec.x) ? Math.max(-520, Math.min(520, rec.x)) : 0;
+  const y = typeof rec.y === 'number' && Number.isFinite(rec.y) ? Math.max(-360, Math.min(360, rec.y)) : 0;
+  return { x, y };
+}
 
 function loadHudPrefs(): HudLayoutPrefs {
   try {
@@ -241,12 +276,20 @@ function loadHudPrefs(): HudLayoutPrefs {
     const p = JSON.parse(raw) as Partial<HudLayoutPrefs>;
     const preset: HudLayoutPreset =
       p.preset === 'kokpit' || p.preset === 'minimal' || p.preset === 'bawah' ? p.preset : 'kokpit';
+    const rawOff = p.offsets;
     return {
       preset,
       autoScale: typeof p.autoScale === 'boolean' ? p.autoScale : true,
-      dashScale: typeof p.dashScale === 'number' ? Math.max(0.72, Math.min(1.25, p.dashScale)) : DEFAULT_HUD_PREFS.dashScale,
-      pedalScale: typeof p.pedalScale === 'number' ? Math.max(0.75, Math.min(1.25, p.pedalScale)) : DEFAULT_HUD_PREFS.pedalScale,
-      opacity: typeof p.opacity === 'number' ? Math.max(0.62, Math.min(1, p.opacity)) : DEFAULT_HUD_PREFS.opacity,
+      dashScale: typeof p.dashScale === 'number' ? Math.max(0.7, Math.min(1.65, p.dashScale)) : DEFAULT_HUD_PREFS.dashScale,
+      pedalScale: typeof p.pedalScale === 'number' ? Math.max(0.75, Math.min(1.75, p.pedalScale)) : DEFAULT_HUD_PREFS.pedalScale,
+      opacity: typeof p.opacity === 'number' ? Math.max(0.25, Math.min(1, p.opacity)) : DEFAULT_HUD_PREFS.opacity,
+      offsets: {
+        switchboard: clampOffset(rawOff?.switchboard),
+        console: clampOffset(rawOff?.console),
+        steer: clampOffset(rawOff?.steer),
+        pedals: clampOffset(rawOff?.pedals),
+        speedo: clampOffset(rawOff?.speedo),
+      },
     };
   } catch {
     return DEFAULT_HUD_PREFS;
@@ -267,7 +310,7 @@ const POI_META: Record<LocationKind, { label: string; colorClass: string; bgClas
 };
 
 const STEER_MAX_DEG = 360; // 1 putaran penuh tiap sisi (2 putaran lock-to-lock)
-const STEER_RETURN_DEG_PER_SEC = 520;
+const STEER_RETURN_EXP = 8.5;
 
 function NavArrowIcon({ action }: { action: NavAction }) {
   if (action === 'arrive') {
@@ -324,7 +367,7 @@ export function HUD({
   muted,
   onMiniMapRef,
   onToggleDoors,
-  onToggleRetarder: _onToggleRetarder,
+  onToggleRetarder,
   onSetRetarderLevel,
   onCycleCamera,
   onSetBlinker,
@@ -360,6 +403,11 @@ export function HUD({
   onRest,
   onWheelSteer,
   onToggleSteerMode,
+  onToggleTv,
+  onToggleMusic,
+  onSetAudioMixer,
+  onOpenYouTube,
+  youtubeActive,
   onTouchControl,
 }: HUDProps) {
   const mapRef = useRef<HTMLCanvasElement | null>(null);
@@ -376,6 +424,14 @@ export function HUD({
     gas: new Set<number>(),
     brake: new Set<number>(),
   });
+  const layoutDragRef = useRef<{
+    key: HudClusterKey;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    baseX: number;
+    baseY: number;
+  } | null>(null);
 
   const [deviceProfile, setDeviceProfile] = useState<DeviceHudProfile>(() => detectDeviceHudProfile());
   const isCoarse = deviceProfile.isCoarse;
@@ -383,6 +439,8 @@ export function HUD({
   const [touchOverride, setTouchOverride] = useState<'auto' | 'on' | 'off'>('auto');
   const [hudPrefs, setHudPrefs] = useState<HudLayoutPrefs>(() => loadHudPrefs());
   const [layoutOpen, setLayoutOpen] = useState(false);
+  const [audioOpen, setAudioOpen] = useState(false);
+  const [editLayout, setEditLayout] = useState(false);
   const [dockOpen, setDockOpen] = useState(() => loadHudPrefs().preset !== 'minimal');
   const [wheelDeg, setWheelDeg] = useState(0);
   const [draggingWheel, setDraggingWheel] = useState(false);
@@ -392,7 +450,11 @@ export function HUD({
 
   const updateHudPrefs = (patch: Partial<HudLayoutPrefs>) => {
     setHudPrefs((cur) => {
-      const next = { ...cur, ...patch };
+      const next = {
+        ...cur,
+        ...patch,
+        offsets: patch.offsets ? { ...cur.offsets, ...patch.offsets } : cur.offsets,
+      };
       try {
         localStorage.setItem(HUD_PREFS_KEY, JSON.stringify(next));
       } catch {
@@ -403,6 +465,69 @@ export function HUD({
       return next;
     });
   };
+
+  const clusterStyle = (key: HudClusterKey, scale: number, origin: string) => {
+    const off = hudPrefs.offsets[key] ?? { x: 0, y: 0 };
+    return {
+      opacity: hudPrefs.opacity,
+      transform: `translate(${off.x}px, ${off.y}px) scale(${scale})`,
+      transformOrigin: origin,
+    };
+  };
+
+  const makeLayoutDragHandlers = (key: HudClusterKey) => ({
+    onClickCapture: (e: React.MouseEvent<HTMLElement>) => {
+      if (!editLayout) return;
+      e.preventDefault();
+      e.stopPropagation();
+    },
+    onPointerDownCapture: (e: React.PointerEvent<HTMLElement>) => {
+      if (!editLayout) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      const cur = hudPrefs.offsets[key] ?? { x: 0, y: 0 };
+      layoutDragRef.current = {
+        key,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        baseX: cur.x,
+        baseY: cur.y,
+      };
+    },
+    onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
+      const d = layoutDragRef.current;
+      if (!editLayout || !d || d.key !== key || d.pointerId !== e.pointerId) return;
+      e.preventDefault();
+      const nx = Math.max(-520, Math.min(520, Math.round(d.baseX + (e.clientX - d.startX))));
+      const ny = Math.max(-360, Math.min(360, Math.round(d.baseY + (e.clientY - d.startY))));
+      updateHudPrefs({ offsets: { ...hudPrefs.offsets, [key]: { x: nx, y: ny } } });
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLElement>) => {
+      if (layoutDragRef.current?.pointerId === e.pointerId) {
+        layoutDragRef.current = null;
+        try {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    },
+    onPointerCancel: () => {
+      layoutDragRef.current = null;
+    },
+  });
+
+  const dragHighlightCls = editLayout
+    ? 'cursor-move rounded-2xl border-2 border-dashed border-amber-400/90 bg-amber-500/10 p-1'
+    : '';
 
   useEffect(() => {
     onMiniMapRef(mapRef.current);
@@ -487,6 +612,7 @@ export function HUD({
     };
     return {
       onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+        if (editLayout) return;
         e.preventDefault();
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -506,6 +632,7 @@ export function HUD({
   };
 
   const handleWheelPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (editLayout) return;
     e.preventDefault();
     if (wheelDragRef.current.active && wheelDragRef.current.pointerId !== e.pointerId) return;
     const el = wheelRef.current;
@@ -569,17 +696,18 @@ export function HUD({
     wheelDragRef.current.active = false;
     wheelDragRef.current.pointerId = null;
 
-    // Setir kembali ke tengah secara bertahap, tidak langsung loncat
+    // Setir kembali ke tengah secara halus (exponential ease-out)
     let last = performance.now();
     const step = (now: number) => {
       const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
       last = now;
       const cur = wheelDragRef.current.deg;
-      const next = Math.sign(cur) * Math.max(0, Math.abs(cur) - STEER_RETURN_DEG_PER_SEC * dt);
-      wheelDragRef.current.deg = next;
-      setWheelDeg(next);
-      onWheelSteerRef.current(-next / STEER_MAX_DEG);
-      if (next !== 0) {
+      const next = cur * Math.exp(-STEER_RETURN_EXP * dt);
+      const snapped = Math.abs(next) < 0.8 ? 0 : next;
+      wheelDragRef.current.deg = snapped;
+      setWheelDeg(snapped);
+      onWheelSteerRef.current(-snapped / STEER_MAX_DEG);
+      if (snapped !== 0) {
         steerReturnRef.current = requestAnimationFrame(step);
       } else {
         steerReturnRef.current = null;
@@ -987,15 +1115,19 @@ export function HUD({
             </button>
           )}
 
-          {/* Ceklok Out & Salary Prompt when shift quota is reached */}
-          {hud.shiftStage === 'done' && (
+          {/* Ceklok Out / 17:00 Closing Prompt when shift quota is reached or evening arrives */}
+          {(hud.shiftStage === 'done' || (hud.clockHour >= 16.5 && hud.shiftStage !== 'home')) && (
             <button
               type="button"
               onClick={onOpenCeklokOut}
-              className="pointer-events-auto flex cursor-pointer items-center gap-2 rounded-xl border border-emerald-300 bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 shadow-2xl transition-colors hover:bg-emerald-400"
+              className="pointer-events-auto flex cursor-pointer items-center gap-2 rounded-xl border border-emerald-300 bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 shadow-2xl transition-all hover:bg-emerald-400 active:scale-[0.98]"
             >
               <Wallet size={15} />
-              <span>Target Piket Selesai · Ceklok Out &amp; Ambil Gaji</span>
+              <span>
+                {hud.clockHour >= 17.0
+                  ? 'Jam 17:00 · Tutup Shift & Ceklok Pulang'
+                  : 'Target Piket Selesai · Ceklok Pulang & Gaji'}
+              </span>
             </button>
           )}
 
@@ -1097,10 +1229,13 @@ export function HUD({
               <Gamepad2 size={15} />
             </button>
             <button
-              onClick={() => setLayoutOpen((o) => !o)}
-              title="Atur Tata Letak & Ukuran Dashboard"
+              onClick={() => {
+                setLayoutOpen((o) => !o);
+                setAudioOpen(false);
+              }}
+              title="Atur Tata Letak, Posisi, Ukuran & Transparansi Kontrol"
               className={`cursor-pointer rounded-lg p-1.5 transition-colors ${
-                layoutOpen
+                layoutOpen || editLayout
                   ? 'bg-sky-500/25 text-sky-300'
                   : 'text-slate-200 hover:bg-white/10'
               }`}
@@ -1115,11 +1250,34 @@ export function HUD({
               <Warehouse size={15} />
             </button>
             <button
-              onClick={onToggleMute}
-              title={muted ? 'Aktifkan Suara' : 'Matikan Suara'}
-              className="cursor-pointer rounded-lg p-1.5 text-slate-200 hover:bg-white/10"
+              onClick={onOpenYouTube}
+              title="Pilih Lagu YouTube (Putar langsung / Mini Player)"
+              className={`relative cursor-pointer rounded-lg p-1.5 transition-colors ${
+                youtubeActive
+                  ? 'bg-red-500/25 text-red-400'
+                  : 'text-red-300 hover:bg-white/10'
+              }`}
             >
-              {muted ? <VolumeX size={15} className="text-red-300" /> : <Volume2 size={15} />}
+              <Youtube size={15} />
+              {youtubeActive && (
+                <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-red-400" />
+              )}
+            </button>
+            <button
+              onClick={() => {
+                setAudioOpen((o) => !o);
+                setLayoutOpen(false);
+              }}
+              title="Pengaturan Suara (Bus, Lalu Lintas, NPC, Musik, Asisten, TV)"
+              className={`cursor-pointer rounded-lg p-1.5 transition-colors ${
+                audioOpen
+                  ? 'bg-amber-500/25 text-amber-300'
+                  : muted
+                  ? 'text-red-300 hover:bg-white/10'
+                  : 'text-slate-200 hover:bg-white/10'
+              }`}
+            >
+              {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
             </button>
             <button
               onClick={toggleTouchControls}
@@ -1141,14 +1299,202 @@ export function HUD({
             </button>
           </div>
 
+          {/* Quick Live Audio Mixer Popover (Bus, Musik, Asisten Navigasi, TV Kabin) */}
+          {audioOpen && (
+            <div className="pointer-events-auto flex w-[256px] flex-col gap-2.5 rounded-xl border border-amber-400/40 bg-[#0b1118]/98 p-3 shadow-2xl">
+              <div className="flex items-center justify-between text-xs font-bold text-white">
+                <span>Mixer Suara</span>
+                <button
+                  type="button"
+                  onClick={onToggleMute}
+                  className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] font-bold ${
+                    muted
+                      ? 'border-red-400/60 bg-red-500/20 text-red-200'
+                      : 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                  }`}
+                >
+                  {muted ? 'SUARA MATI' : 'AKTIF'}
+                </button>
+              </div>
+              <label className="flex flex-col gap-1 text-[10px] text-slate-300">
+                <div className="flex justify-between font-mono-num">
+                  <span>Master</span>
+                  <span className="text-white">{Math.round(hud.audioMixer.master * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={hud.audioMixer.master}
+                  onChange={(e) => onSetAudioMixer({ master: Number(e.target.value) })}
+                  className="accent-white"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[10px] text-slate-300">
+                <div className="flex justify-between font-mono-num">
+                  <span>Mesin, Rem Angin &amp; Klakson</span>
+                  <span className="text-amber-300">{Math.round(hud.audioMixer.bus * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={hud.audioMixer.bus}
+                  onChange={(e) => onSetAudioMixer({ bus: Number(e.target.value) })}
+                  className="accent-amber-400"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[10px] text-slate-300">
+                <div className="flex items-center justify-between font-mono-num">
+                  <span>Asisten Navigasi</span>
+                  <button
+                    type="button"
+                    onClick={onToggleNavVoice}
+                    className={`cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold ${
+                      hud.navVoiceEnabled
+                        ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                        : 'border-white/15 bg-white/[0.05] text-slate-400'
+                    }`}
+                  >
+                    {hud.navVoiceEnabled ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={hud.audioMixer.voice}
+                  onChange={(e) => onSetAudioMixer({ voice: Number(e.target.value) })}
+                  className="accent-emerald-400"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[10px] text-slate-300">
+                <div className="flex items-center justify-between font-mono-num">
+                  <span className="inline-flex items-center gap-1"><Music size={11} /> Musik / Radio</span>
+                  <button
+                    type="button"
+                    onClick={onToggleMusic}
+                    className={`cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold ${
+                      hud.musicOn
+                        ? 'border-violet-400/60 bg-violet-500/20 text-violet-200'
+                        : 'border-white/15 bg-white/[0.05] text-slate-400'
+                    }`}
+                  >
+                    {hud.musicOn ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={hud.audioMixer.music}
+                  onChange={(e) => onSetAudioMixer({ music: Number(e.target.value) })}
+                  className="accent-violet-400"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[10px] text-slate-300">
+                <div className="flex items-center justify-between font-mono-num">
+                  <span className="inline-flex items-center gap-1"><Tv size={11} /> TV Kabin</span>
+                  <button
+                    type="button"
+                    onClick={onToggleTv}
+                    className={`cursor-pointer rounded border px-1.5 py-0.5 text-[9px] font-bold ${
+                      hud.tvOn
+                        ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-200'
+                        : 'border-white/15 bg-white/[0.05] text-slate-400'
+                    }`}
+                  >
+                    {hud.tvOn ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={hud.audioMixer.tv}
+                  onChange={(e) => onSetAudioMixer({ tv: Number(e.target.value) })}
+                  className="accent-cyan-400"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[10px] text-slate-300">
+                <div className="flex justify-between font-mono-num">
+                  <span className="inline-flex items-center gap-1"><Car size={11} /> Lalu Lintas &amp; Kota</span>
+                  <span className="text-orange-300">{Math.round((hud.audioMixer.ambience ?? 0.85) * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={hud.audioMixer.ambience ?? 0.85}
+                  onChange={(e) => onSetAudioMixer({ ambience: Number(e.target.value) })}
+                  className="accent-orange-400"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[10px] text-slate-300">
+                <div className="flex justify-between font-mono-num">
+                  <span className="inline-flex items-center gap-1"><Users size={11} /> Suara NPC &amp; Penumpang</span>
+                  <span className="text-pink-300">{Math.round((hud.audioMixer.npc ?? 0.92) * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.02}
+                  value={hud.audioMixer.npc ?? 0.92}
+                  onChange={(e) => onSetAudioMixer({ npc: Number(e.target.value) })}
+                  className="accent-pink-400"
+                />
+              </label>
+              <div className="flex flex-col gap-1.5 border-t border-white/10 pt-2">
+                <span className="text-[10px] font-semibold text-slate-300">Pilih Backsound Soundtrack</span>
+                <div className="grid grid-cols-2 gap-1">
+                  {MUSIC_TRACKS.map((tr) => {
+                    const active = (hud.audioMixer.musicTrack ?? 'melayu') === tr.id;
+                    return (
+                      <button
+                        key={tr.id}
+                        type="button"
+                        onClick={() => onSetAudioMixer({ musicTrack: tr.id, musicOn: true })}
+                        className={`cursor-pointer truncate rounded-md border px-2 py-1 text-[10px] font-semibold ${
+                          active
+                            ? 'border-violet-400 bg-violet-500/25 text-violet-200'
+                            : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+                        }`}
+                      >
+                        {tr.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAudioOpen(false);
+                    onOpenYouTube();
+                  }}
+                  className="mt-0.5 flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-red-400/50 bg-red-600/20 px-2.5 py-1.5 text-[10px] font-bold text-red-200 hover:bg-red-600/35"
+                >
+                  <Youtube size={13} />
+                  <span>{youtubeActive ? 'YouTube Aktif · Ganti Lagu' : 'Buka Lagu di YouTube'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Dashboard Layout & Size Popover (No backdrop-blur over WebGL) */}
           {layoutOpen && (
-            <div className="pointer-events-auto flex w-[238px] flex-col gap-2.5 rounded-xl border border-sky-400/35 bg-[#0b1118]/96 p-3 shadow-2xl">
+            <div className="pointer-events-auto flex w-[256px] flex-col gap-2.5 rounded-xl border border-sky-400/35 bg-[#0b1118]/98 p-3 shadow-2xl">
               <div className="flex items-center justify-between text-xs font-bold text-white">
                 <span>Tata Letak & Ukuran</span>
                 <button
                   type="button"
-                  onClick={() => updateHudPrefs(DEFAULT_HUD_PREFS)}
+                  onClick={() => updateHudPrefs({ ...DEFAULT_HUD_PREFS, offsets: { ...DEFAULT_OFFSETS } })}
                   className="cursor-pointer text-[10px] font-medium text-sky-300 hover:underline"
                 >
                   Reset
@@ -1176,6 +1522,30 @@ export function HUD({
                   </button>
                 ))}
               </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditLayout((e) => !e);
+                    setLayoutOpen(false);
+                  }}
+                  className={`flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[10px] font-bold transition-colors ${
+                    editLayout
+                      ? 'border-amber-400 bg-amber-500/25 text-amber-200'
+                      : 'border-amber-400/50 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+                  }`}
+                >
+                  <Move size={12} />
+                  <span>{editLayout ? 'Selesai Geser' : 'Geser Posisi Kontrol'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => updateHudPrefs({ offsets: { ...DEFAULT_OFFSETS } })}
+                  className="cursor-pointer rounded-lg border border-white/15 bg-white/[0.05] px-2 py-1.5 text-[10px] font-semibold text-slate-200 hover:bg-white/10"
+                >
+                  Reset Posisi
+                </button>
+              </div>
               <div className="flex items-center justify-between rounded-lg border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px]">
                 <span className="text-slate-300">
                   Layar: <strong className="text-white">{deviceProfile.label}</strong>
@@ -1200,13 +1570,13 @@ export function HUD({
               </div>
               <label className="flex flex-col gap-1 text-[10px] text-slate-300">
                 <div className="flex justify-between font-mono-num">
-                  <span>Ukuran Panel & Saklar</span>
+                  <span>Ukuran Panel &amp; Saklar</span>
                   <span className="text-sky-300">{Math.round(effectiveDashScale * 100)}%</span>
                 </div>
                 <input
                   type="range"
-                  min={0.72}
-                  max={1.25}
+                  min={0.7}
+                  max={1.65}
                   step={0.02}
                   value={effectiveDashScale}
                   onChange={(e) =>
@@ -1221,13 +1591,13 @@ export function HUD({
               </label>
               <label className="flex flex-col gap-1 text-[10px] text-slate-300">
                 <div className="flex justify-between font-mono-num">
-                  <span>Ukuran Pedal & Setir</span>
+                  <span>Ukuran Pedal &amp; Setir</span>
                   <span className="text-emerald-300">{Math.round(effectivePedalScale * 100)}%</span>
                 </div>
                 <input
                   type="range"
                   min={0.75}
-                  max={1.25}
+                  max={1.75}
                   step={0.02}
                   value={effectivePedalScale}
                   onChange={(e) =>
@@ -1242,12 +1612,12 @@ export function HUD({
               </label>
               <label className="flex flex-col gap-1 text-[10px] text-slate-300">
                 <div className="flex justify-between font-mono-num">
-                  <span>Transparansi Panel</span>
+                  <span>Transparansi (Opacity)</span>
                   <span className="text-amber-300">{Math.round(hudPrefs.opacity * 100)}%</span>
                 </div>
                 <input
                   type="range"
-                  min={0.62}
+                  min={0.25}
                   max={1}
                   step={0.02}
                   value={hudPrefs.opacity}
@@ -1301,25 +1671,44 @@ export function HUD({
         </div>
       </div>
 
+      {/* Floating Edit-Layout Toolbar */}
+      {editLayout && (
+        <div className="pointer-events-auto fixed left-1/2 top-20 z-50 flex -translate-x-1/2 items-center gap-2 rounded-xl border border-amber-400/70 bg-[#0b1118]/98 px-3.5 py-2 shadow-2xl">
+          <Move size={14} className="text-amber-300" />
+          <span className="text-xs font-bold text-white">Geser panel kontrol ke posisi favorit</span>
+          <button
+            type="button"
+            onClick={() => updateHudPrefs({ offsets: { ...DEFAULT_OFFSETS } })}
+            className="cursor-pointer rounded-lg border border-white/15 bg-white/[0.06] px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:bg-white/10"
+          >
+            Reset
+          </button>
+          <button
+            type="button"
+            onClick={() => setEditLayout(false)}
+            className="cursor-pointer rounded-lg bg-amber-500 px-3 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-400"
+          >
+            Selesai
+          </button>
+        </div>
+      )}
+
       {/* VARIED SIDE FLANKS (Kokpit & Minimal presets): top-anchored & z-20 so Saklar NEVER gets covered by steering wheel! */}
       {hudPrefs.preset !== 'bawah' && (
         <div className="pointer-events-none relative z-20 flex min-h-0 flex-1 items-start justify-between gap-2 overflow-visible py-1.5">
           {/* LEFT FLANK: Top-aligned Saklar menu (compact horizontal grid on touch/short screens to clear steering wheel completely) */}
           <div
-            className="pointer-events-auto flex max-h-full min-h-0 flex-col items-start gap-1"
-            style={{
-              opacity: hudPrefs.opacity,
-              transform: `scale(${effectiveDashScale})`,
-              transformOrigin: 'left top',
-            }}
+            {...makeLayoutDragHandlers('switchboard')}
+            className={`pointer-events-auto flex max-h-full min-h-0 flex-col items-start gap-1 ${dragHighlightCls}`}
+            style={clusterStyle('switchboard', effectiveDashScale, 'left top')}
           >
             <button
               type="button"
-              onClick={() => setDockOpen((o) => !o)}
+              onClick={() => !editLayout && setDockOpen((o) => !o)}
               className="flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-white/15 bg-[#0b1118]/94 px-2.5 py-1 text-[10px] font-bold text-slate-100 shadow-lg hover:border-amber-400/50 hover:text-white"
             >
-              {dockOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
-              <span>{dockOpen ? 'Tutup Saklar' : 'Saklar'}</span>
+              {editLayout ? <Move size={11} className="text-amber-300" /> : dockOpen ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+              <span>{editLayout ? 'Geser Saklar' : dockOpen ? 'Tutup Saklar' : 'Saklar'}</span>
             </button>
             {dockOpen && (
               <div className="hud-scroll max-h-full overflow-y-auto pr-0.5">
@@ -1333,6 +1722,8 @@ export function HUD({
                   onSetHighBeamFlash={onSetHighBeamFlash}
                   onToggleCabinLight={onToggleCabinLight}
                   onCycleWiperMode={onToggleWipers}
+                  onToggleTv={onToggleTv}
+                  onToggleMusic={onToggleMusic}
                   onSetHorn={onSetHorn}
                   onCycleCamera={onCycleCamera}
                   onToggleSteerMode={onToggleSteerMode}
@@ -1344,15 +1735,17 @@ export function HUD({
             )}
           </div>
 
-          {/* RIGHT FLANK: Vertical Driver Side Console (Tuas Rem Angin P + Retarder 0-3 + Persneling) */}
+          {/* RIGHT FLANK: Vertical Driver Side Console (Rem Tangan P + Rem Angin ON/OFF + Persneling) */}
           <div
-            className="pointer-events-auto flex max-h-full min-h-0 flex-col items-end gap-1.5 overflow-y-auto"
-            style={{
-              opacity: hudPrefs.opacity,
-              transform: `scale(${effectiveDashScale})`,
-              transformOrigin: 'right top',
-            }}
+            {...makeLayoutDragHandlers('console')}
+            className={`pointer-events-auto flex max-h-full min-h-0 flex-col items-end gap-1.5 overflow-y-auto ${dragHighlightCls}`}
+            style={clusterStyle('console', effectiveDashScale, 'right top')}
           >
+            {editLayout && (
+              <span className="inline-flex items-center gap-1 rounded bg-amber-500/25 px-2 py-0.5 text-[9px] font-bold text-amber-200">
+                <Move size={10} /> Geser Konsol
+              </span>
+            )}
             <AirBrakeLever
               engaged={hud.airBrake}
               airBar={hud.airBar}
@@ -1364,6 +1757,7 @@ export function HUD({
             <RetarderLever
               level={hud.retarderLevel}
               onSetLevel={onSetRetarderLevel}
+              onToggle={onToggleRetarder}
               compact={isCoarse || hudPrefs.preset === 'minimal'}
             />
 
@@ -1471,16 +1865,18 @@ export function HUD({
           <div className="pointer-events-none flex items-end justify-between gap-2">
             {/* LEFT THUMB ZONE: Steering Wheel or Arrow Pads */}
             <div
-              className="pointer-events-auto flex flex-col items-start gap-1.5"
-              style={{
-                opacity: hudPrefs.opacity,
-                transform: `scale(${effectivePedalScale})`,
-                transformOrigin: 'left bottom',
-              }}
+              {...makeLayoutDragHandlers('steer')}
+              className={`pointer-events-auto flex flex-col items-start gap-1.5 ${dragHighlightCls}`}
+              style={clusterStyle('steer', effectivePedalScale, 'left bottom')}
             >
+              {editLayout && (
+                <span className="inline-flex items-center gap-1 rounded bg-amber-500/25 px-2 py-0.5 text-[9px] font-bold text-amber-200">
+                  <Move size={10} /> Geser Setir
+                </span>
+              )}
               {hudPrefs.preset === 'bawah' && (
                 <div className="flex items-center gap-1.5">
-                  <RetarderLever level={hud.retarderLevel} onSetLevel={onSetRetarderLevel} compact />
+                  <RetarderLever level={hud.retarderLevel} onSetLevel={onSetRetarderLevel} onToggle={onToggleRetarder} compact />
                   {hud.reverseAlert && (
                     <span className="rounded-lg border border-rose-400/70 bg-rose-950/90 px-2 py-1 text-[10px] font-bold text-rose-200">
                       MUNDUR
@@ -1556,6 +1952,8 @@ export function HUD({
                   onSetHighBeamFlash={onSetHighBeamFlash}
                   onToggleCabinLight={onToggleCabinLight}
                   onCycleWiperMode={onToggleWipers}
+                  onToggleTv={onToggleTv}
+                  onToggleMusic={onToggleMusic}
                   onSetHorn={onSetHorn}
                   onCycleCamera={onCycleCamera}
                   onToggleSteerMode={onToggleSteerMode}
@@ -1594,15 +1992,17 @@ export function HUD({
               </div>
             </div>
 
-            {/* RIGHT THUMB ZONE: Realistic REM ANGIN & GAS Pedals (+ inline gear/air brake only in 'bawah' preset) */}
+            {/* RIGHT THUMB ZONE: Realistic REM & GAS Pedals (+ inline gear/air brake only in 'bawah' preset) */}
             <div
-              className="pointer-events-auto flex flex-col items-end gap-1.5"
-              style={{
-                opacity: hudPrefs.opacity,
-                transform: `scale(${effectivePedalScale})`,
-                transformOrigin: 'right bottom',
-              }}
+              {...makeLayoutDragHandlers('pedals')}
+              className={`pointer-events-auto flex flex-col items-end gap-1.5 ${dragHighlightCls}`}
+              style={clusterStyle('pedals', effectivePedalScale, 'right bottom')}
             >
+              {editLayout && (
+                <span className="inline-flex items-center gap-1 rounded bg-amber-500/25 px-2 py-0.5 text-[9px] font-bold text-amber-200">
+                  <Move size={10} /> Geser Pedal
+                </span>
+              )}
               {hudPrefs.preset === 'bawah' && (
                 <div className="flex items-center gap-1.5">
                   <div className="flex items-center gap-1 rounded-xl border border-white/15 bg-[#0b1118]/92 p-1.5 shadow-2xl">
@@ -1697,12 +2097,9 @@ export function HUD({
           /* Desktop Kokpit / Minimal bottom: clean open road center! */
           <div className="flex items-end justify-between gap-3">
             <div
-              className="pointer-events-auto hidden sm:block"
-              style={{
-                opacity: hudPrefs.opacity,
-                transform: `scale(${effectiveDashScale})`,
-                transformOrigin: 'left bottom',
-              }}
+              {...makeLayoutDragHandlers('speedo')}
+              className={`pointer-events-auto hidden sm:block ${dragHighlightCls}`}
+              style={clusterStyle('speedo', effectiveDashScale, 'left bottom')}
             >
               <Speedometer hud={hud} />
             </div>
@@ -1715,12 +2112,9 @@ export function HUD({
             </div>
 
             <div
-              className="pointer-events-auto"
-              style={{
-                opacity: hudPrefs.opacity,
-                transform: `scale(${effectivePedalScale})`,
-                transformOrigin: 'right bottom',
-              }}
+              {...makeLayoutDragHandlers('pedals')}
+              className={`pointer-events-auto ${dragHighlightCls}`}
+              style={clusterStyle('pedals', effectivePedalScale, 'right bottom')}
             >
               <PedalCluster
                 gasPress={hud.gasPedal}
@@ -1777,6 +2171,8 @@ export function HUD({
                   onSetHighBeamFlash={onSetHighBeamFlash}
                   onToggleCabinLight={onToggleCabinLight}
                   onCycleWiperMode={onToggleWipers}
+                  onToggleTv={onToggleTv}
+                  onToggleMusic={onToggleMusic}
                   onSetHorn={onSetHorn}
                   onCycleCamera={onCycleCamera}
                   onToggleSteerMode={onToggleSteerMode}
@@ -1793,9 +2189,9 @@ export function HUD({
               </button>
             </div>
 
-            {/* Bottom Row: Retarder Lever + Persneling + Vertical Tuas Rem Angin + Interactive REM & GAS Pedals */}
+            {/* Bottom Row: Rem Angin ON/OFF + Persneling + Rem Tangan (P) + Interactive REM & GAS Pedals */}
             <div className="flex items-end gap-2">
-              <RetarderLever level={hud.retarderLevel} onSetLevel={onSetRetarderLevel} />
+              <RetarderLever level={hud.retarderLevel} onSetLevel={onSetRetarderLevel} onToggle={onToggleRetarder} />
 
               {/* Tactile Persneling Gigi */}
               <div className="flex shrink-0 flex-col justify-between gap-1.5 rounded-xl border border-white/15 bg-[#0b1118]/92 px-2.5 py-2 shadow-2xl">

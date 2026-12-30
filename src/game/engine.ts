@@ -12,11 +12,13 @@ import { TRAFFIC_VEHICLE_CATALOG, buildCatalogNpc } from './catalogAssets';
 import {
   BUS_SPECS,
   CAMERA_LABELS,
+  DEFAULT_AUDIO_MIXER,
   DEFAULT_HEALTH,
   MOD_PRICES,
   ROOM_ITEMS,
   createDefaultMod,
   formatRp,
+  type AudioMixerSettings,
   type BlinkerState,
   type BusHealthState,
   type BusModState,
@@ -29,6 +31,7 @@ import {
   type HudSnapshot,
   type LightMode,
   type MissionMode,
+  type MusicTrackId,
   type NavAction,
   type RetarderLevel,
   type RoomItemId,
@@ -41,6 +44,44 @@ import {
   type WiperMode,
 } from './types';
 import { buildWorld, ROAD_DECK_Y, SIDEWALK_Y, type BuiltWorld, type PoiNode } from './world';
+
+const NPC_DOOR_LINES = [
+  'Ayo naik, masih kosong!',
+  'Pintu dibuka, silakan naik ya!',
+  'Hati-hati tangga busnya, silakan masuk.',
+];
+const NPC_BOARD_LINES = [
+  'Permisi Pak, ke depan ya.',
+  'Bang, satu tiket ya!',
+  'Assalamualaikum Pak Sopir, numpang ke halte depan.',
+  'Pagi Pak, ikut sampai terminal ya.',
+  'Makasih Pak sudah berhenti.',
+];
+const NPC_ALIGHT_LINES = [
+  'Kiri Pak, makasih ya!',
+  'Terima kasih Pak Sopir, hati-hati di jalan!',
+  'Sampai sini aja Bang, mantap!',
+  'Makasih banyak ya Pak.',
+];
+const NPC_HONK_LINES = [
+  'Om telolet om! Mantap Bang!',
+  'Klaksonnya keren banget Pak!',
+  'Hoi! Hati-hati Bang!',
+];
+const NPC_BRAKE_LINES = [
+  'Aduh Pak, pelan-pelan ngeremnya!',
+  'Waduh hampir jatuh nih, hati-hati Pak!',
+  'Santai aja Pak Sopir, bawa penumpang nih!',
+];
+const NPC_CRASH_LINES = [
+  'Astaga! Aduh tabrakan!',
+  'Waduh Pak, hati-hati dong!',
+];
+const NPC_CRUISE_LINES = [
+  'Enak banget AC-nya dingin ya.',
+  'Jalanan Pekanbaru lumayan ramai hari ini.',
+  'Nanti turun di depan simpang ya Pak.',
+];
 
 const TRAFFIC_COUNTS: Record<TrafficDensityMode, number> = {
   sepi: 6,
@@ -79,6 +120,7 @@ interface TrafficCar {
   npcStopTimer?: number;
   npcStopCooldown?: number;
   npcWaitAtStop?: number;
+  vehicleKind?: 'car' | 'moto' | 'truck' | 'bus';
 }
 
 interface AmbientWalker {
@@ -267,6 +309,10 @@ export class TrayekEropaEngine {
   // Mission / Daily Piket Shift state
   private nextPoiIdx = 1; // 0 is Pool Depo, start heading to first stop
   private shiftStage: ShiftStage = 'home';
+  private shiftCloseDue = false;
+  private shiftClosePrompted = false;
+  private overtimeActive = false;
+  private tvOn = false;
   private dailyPiket: DailyPiketInfo;
   private piketStopsDone = 0;
   private ceklokTime = '';
@@ -282,6 +328,15 @@ export class TrayekEropaEngine {
   private safetyScore = 100;
   private harshCooldown = 0;
   private hitCooldown = 0;
+  private npcHonkCooldown = 0;
+  private npcCruiseTimer = 18;
+  private nearestCarDist = 999;
+  private nearestCarSpeed = 0;
+  private nearestMotoDist = 999;
+  private nearestMotoSpeed = 0;
+  private nearestTruckDist = 999;
+  private nearestTruckSpeed = 0;
+  private nearestWalkerDist = 999;
   private engineOn = false;
   private engineStarting = false;
   private starterTimer = 0;
@@ -352,7 +407,14 @@ export class TrayekEropaEngine {
 
     this.audio = new BusAudioEngine();
     this.audio.setMuted(this.save.preferences.muted);
+    const savedAudio = this.save.preferences.audio ?? { ...DEFAULT_AUDIO_MIXER };
+    this.audio.setMixer(savedAudio);
+    this.audio.setTvOn(this.tvOn);
     this.navVoice = new NavVoiceAssistant();
+    this.navVoice.setVolume(savedAudio.voice);
+    this.navVoice.setOnSpeakingChange((speaking) => {
+      this.audio.setVoiceDucking(speaking);
+    });
 
     this.isSoftwareGl = (() => {
       try {
@@ -1197,6 +1259,7 @@ export class TrayekEropaEngine {
         npcStopTimer: 0,
         npcStopCooldown: isNpcBus ? 6 + npcSlot * 4 : 0,
         npcWaitAtStop: 0,
+        vehicleKind: isNpcBus ? 'bus' : isMoto ? 'moto' : isTruck ? 'truck' : 'car',
       });
     }
     this.applyTrafficDensity();
@@ -1445,6 +1508,10 @@ export class TrayekEropaEngine {
     this.shiftStage = 'home';
     this.piketStopsDone = 0;
     this.ceklokTime = '';
+    this.shiftCloseDue = false;
+    this.shiftClosePrompted = false;
+    this.overtimeActive = false;
+    this.clockHour = this.dailyPiket.shiftStartHour;
     this.audio.playRestChime();
     persistSaveData(this.save);
     this.onSaveChange({ ...this.save });
@@ -1452,6 +1519,83 @@ export class TrayekEropaEngine {
     this.setMode('title');
     this.emitHud();
     return { salary, safetyBonus, total };
+  }
+
+  public acceptOvertime(): void {
+    this.shiftCloseDue = false;
+    this.overtimeActive = true;
+    this.toast('Mode Lembur aktif — lanjutkan perjalanan Anda', 'info');
+    this.emitHud();
+  }
+
+  public dismissShiftClose(): void {
+    this.shiftCloseDue = false;
+    this.emitHud();
+  }
+
+  public setAudioMixer(patch: Partial<AudioMixerSettings>): void {
+    this.audio.unlock();
+    const cur = this.save.preferences.audio ?? { ...DEFAULT_AUDIO_MIXER };
+    const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+    const next: AudioMixerSettings = {
+      master: patch.master !== undefined ? clamp01(patch.master) : cur.master,
+      bus: patch.bus !== undefined ? clamp01(patch.bus) : cur.bus,
+      music: patch.music !== undefined ? clamp01(patch.music) : cur.music,
+      voice: patch.voice !== undefined ? clamp01(patch.voice) : cur.voice,
+      tv: patch.tv !== undefined ? clamp01(patch.tv) : cur.tv,
+      ambience: patch.ambience !== undefined ? clamp01(patch.ambience) : cur.ambience,
+      npc: patch.npc !== undefined ? clamp01(patch.npc) : cur.npc,
+      musicOn: patch.musicOn !== undefined ? patch.musicOn : cur.musicOn,
+      musicTrack: patch.musicTrack !== undefined ? patch.musicTrack : cur.musicTrack,
+    };
+    this.save.preferences.audio = next;
+    this.audio.setMixer(next);
+    this.navVoice.setVolume(next.voice);
+    persistSaveData(this.save);
+    this.onSaveChange({ ...this.save });
+    this.emitHud();
+  }
+
+  public setMusicTrack(track: MusicTrackId): void {
+    this.audio.playSwitchClick(true);
+    this.setAudioMixer({ musicTrack: track, musicOn: true });
+  }
+
+  public setExternalMusicActive(active: boolean): void {
+    this.audio.setExternalMusicActive(active);
+  }
+
+  private speakRandomNpc(lines: string[], pitchMin = 0.88, pitchMax = 1.26): void {
+    if (this.save.preferences.muted) return;
+    const npcVol = this.save.preferences.audio?.npc ?? DEFAULT_AUDIO_MIXER.npc;
+    if (npcVol <= 0.04 || lines.length === 0) return;
+    const line = lines[Math.floor(Math.random() * lines.length)];
+    const pitch = pitchMin + Math.random() * (pitchMax - pitchMin);
+    this.navVoice.speakNpc(line, npcVol, pitch, 1.04);
+  }
+
+  public toggleMusic(): void {
+    const cur = this.save.preferences.audio?.musicOn ?? false;
+    this.audio.playSwitchClick(!cur);
+    this.setAudioMixer({ musicOn: !cur });
+    this.toast(`Musik / Soundtrack ${!cur ? 'ON' : 'OFF'}`, 'info');
+  }
+
+  public toggleCabinTv(): void {
+    this.audio.unlock();
+    this.tvOn = !this.tvOn;
+    this.audio.setTvOn(this.tvOn);
+    this.audio.playSwitchClick(this.tvOn);
+    const hasTv = this.getBusMods(this.bus.spec.id).tvLevel > 0;
+    this.toast(
+      this.tvOn
+        ? hasTv
+          ? 'TV Kabin ON — audio hiburan menyala'
+          : 'Audio TV Kabin ON (upgrade TV di Garasi untuk layar ganda)'
+        : 'TV Kabin OFF',
+      'info',
+    );
+    this.emitHud();
   }
 
   public claimMission(missionId: string): { ok: boolean; message: string } {
@@ -1933,7 +2077,12 @@ export class TrayekEropaEngine {
     this.doorsOpen = !this.doorsOpen;
     this.stopServiceTimer = 0;
     this.audio.playDoorChime(this.doorsOpen);
-    if (!this.doorsOpen) {
+    if (this.doorsOpen) {
+      const poi = this.world.pois[this.nextPoiIdx];
+      if (poi && Math.hypot(this.pos.x - poi.stopPos.x, this.pos.z - poi.stopPos.z) < 16) {
+        this.speakRandomNpc(NPC_DOOR_LINES, 0.92, 1.15);
+      }
+    } else {
       this.stopServed = false;
       this.boardingCount = 0;
       this.alightingCount = 0;
@@ -1942,15 +2091,26 @@ export class TrayekEropaEngine {
 
   public setRetarderLevel(lvl: RetarderLevel): void {
     this.audio.unlock();
+    const wasOn = this.retarderLevel > 0;
     this.retarderLevel = lvl;
     this.retarder = lvl > 0;
-    this.audio.playSwitchClick(lvl > 0);
-    this.toast(lvl === 0 ? 'Retarder Nonaktif' : `Retarder Tahap ${lvl}/3`, 'info');
+    if (wasOn !== this.retarder) {
+      this.audio.playServiceAirBrake(this.retarder);
+    } else {
+      this.audio.playSwitchClick(lvl > 0);
+    }
+    this.toast(
+      lvl === 0
+        ? 'Rem Angin OFF — melaju bebas'
+        : `Rem Angin ON (Tahap ${lvl}/3) — laju ditahan halus`,
+      lvl > 0 ? 'info' : 'success',
+    );
     this.emitHud();
   }
 
   public toggleRetarder(): void {
-    const next = ((this.retarderLevel + 1) % 4) as RetarderLevel;
+    this.audio.unlock();
+    const next: RetarderLevel = this.retarderLevel > 0 ? 0 : 2;
     this.setRetarderLevel(next);
   }
 
@@ -2115,7 +2275,20 @@ export class TrayekEropaEngine {
 
   public setHorn(active: boolean): void {
     this.audio.unlock();
+    const justPressed = active && !this.hornActive;
     this.hornActive = active;
+    if (justPressed && this.mode === 'playing' && this.npcHonkCooldown <= 0) {
+      if (this.nearestWalkerDist < 28 || this.nearestCarDist < 16) {
+        this.npcHonkCooldown = 6.5;
+        const isTelolet = this.getBusMods(this.bus.spec.id).hornMode === 'telolet';
+        this.audio.playNpcReaction(isTelolet ? 'honk_cheer' : 'board');
+        this.speakRandomNpc(
+          isTelolet ? NPC_HONK_LINES.slice(0, 2) : NPC_HONK_LINES,
+          isTelolet ? 1.05 : 0.88,
+          isTelolet ? 1.32 : 1.15,
+        );
+      }
+    }
   }
 
   public toggleManualGear(): void {
@@ -2210,9 +2383,9 @@ export class TrayekEropaEngine {
     this.audio.playAirBrakeLever(this.airBrake);
     if (this.airBrake) {
       this.airPressure = Math.max(12, this.airPressure - 4.5);
-      this.toast('Tuas Rem Angin DITARIK — bus terkunci aman', 'info');
+      this.toast('Rem Tangan (P) DITARIK — bus terkunci aman', 'info');
     } else {
-      this.toast('Tuas Rem Angin DILEPAS — siap jalan', 'success');
+      this.toast('Rem Tangan (P) DILEPAS — siap jalan', 'success');
     }
     this.emitHud();
   }
@@ -2369,6 +2542,7 @@ export class TrayekEropaEngine {
     else if (k === 'l') this.toggleHeadlights();
     else if (k === 'j') this.setHighBeamFlash(true);
     else if (k === 'i') this.toggleCabinLight();
+    else if (k === 'y') this.toggleCabinTv();
     else if (k === 'v') this.toggleWipers();
     else if (k === 'h') this.setHorn(true);
     else if (k === 'm') this.toggleManualGear();
@@ -2487,6 +2661,26 @@ export class TrayekEropaEngine {
     this.worldTime += dt;
     if (this.timePreset === 'auto' && this.mode !== 'garage') {
       this.clockHour = (this.clockHour + dt * 0.085) % 24;
+    }
+
+    // 17:00 daily shift-closing event (Warung-Simulator style closing prompt)
+    if (
+      this.mode === 'playing' &&
+      this.shiftStage !== 'home' &&
+      !this.overtimeActive &&
+      !this.shiftClosePrompted &&
+      this.clockHour >= 17.0 &&
+      this.clockHour < 22.0
+    ) {
+      this.shiftClosePrompted = true;
+      this.shiftCloseDue = true;
+      this.audio.playRestChime();
+      this.toast('Pukul 17:00 WIB — Jam kerja selesai! Ceklok pulang atau lanjut lembur.', 'warning');
+      this.navVoice.speak(
+        'Pukul tujuh belas nol nol. Jam operasional hari ini selesai. Silakan ceklok pulang ke mes atau lanjut lembur.',
+        true,
+      );
+      this.emitHud();
     }
 
     const h = this.clockHour;
@@ -2924,6 +3118,14 @@ export class TrayekEropaEngine {
       return a + diff * alpha;
     };
 
+    this.nearestCarDist = 999;
+    this.nearestCarSpeed = 0;
+    this.nearestMotoDist = 999;
+    this.nearestMotoSpeed = 0;
+    this.nearestTruckDist = 999;
+    this.nearestTruckSpeed = 0;
+    this.nearestWalkerDist = 999;
+
     for (let i = 0; i < this.cars.length; i++) {
       const c = this.cars[i];
       if (!c.active) continue;
@@ -3205,8 +3407,27 @@ export class TrayekEropaEngine {
       // GTA-style radius culling: hide distant traffic car meshes cleanly while simulation keeps running
       const cDx = carX - this.pos.x;
       const cDz = carZ - this.pos.z;
-      const showCar = cDx * cDx + cDz * cDz <= 275 * 275;
+      const cDistSq = cDx * cDx + cDz * cDz;
+      const showCar = cDistSq <= 275 * 275;
       if (c.group.visible !== showCar) c.group.visible = showCar;
+      if (cDistSq < 42 * 42) {
+        const cDist = Math.sqrt(cDistSq);
+        const relSpd = Math.abs(c.speed - this.speed * (c.dir === 1 ? 1 : -1));
+        if (c.vehicleKind === 'moto') {
+          if (cDist < this.nearestMotoDist) {
+            this.nearestMotoDist = cDist;
+            this.nearestMotoSpeed = relSpd;
+          }
+        } else if (c.vehicleKind === 'truck' || c.vehicleKind === 'bus') {
+          if (cDist < this.nearestTruckDist) {
+            this.nearestTruckDist = cDist;
+            this.nearestTruckSpeed = relSpd;
+          }
+        } else if (cDist < this.nearestCarDist) {
+          this.nearestCarDist = cDist;
+          this.nearestCarSpeed = relSpd;
+        }
+      }
 
       for (const w of c.wheels) w.rotation.x += (c.speed * dt) / c.wheelRadius;
 
@@ -3285,6 +3506,8 @@ export class TrayekEropaEngine {
             this.sessionFines += 120000;
             this.safetyScore = Math.max(0, this.safetyScore - 14);
             this.audio.playCrash();
+            this.audio.playNpcReaction('warn');
+            this.speakRandomNpc(NPC_CRASH_LINES, 0.9, 1.25);
             persistSaveData(this.save);
             this.onSaveChange({ ...this.save });
             this.toast(`Tabrakan! Bodi & mesin rusak · Denda ${formatRp(120000)}`, 'danger');
@@ -3324,8 +3547,13 @@ export class TrayekEropaEngine {
       const wz = s.point.z + s.right.z * w.offset;
       const wDx = wx - this.pos.x;
       const wDz = wz - this.pos.z;
+      const wDistSq = wDx * wDx + wDz * wDz;
+      if (wDistSq < 36 * 36) {
+        const wd = Math.sqrt(wDistSq);
+        if (wd < this.nearestWalkerDist) this.nearestWalkerDist = wd;
+      }
       // GTA-style NPC radius culling (155 m)
-      const inRange = wDx * wDx + wDz * wDz <= 155 * 155;
+      const inRange = wDistSq <= 155 * 155;
       if (w.group.visible !== inRange) w.group.visible = inRange;
       if (!inRange) return;
 
@@ -3349,6 +3577,7 @@ export class TrayekEropaEngine {
 
     this.hitCooldown = Math.max(0, this.hitCooldown - dt);
     this.harshCooldown = Math.max(0, this.harshCooldown - dt);
+    this.npcHonkCooldown = Math.max(0, this.npcHonkCooldown - dt);
     this.toastTimer = Math.max(0, this.toastTimer - dt);
     this.shake = Math.max(0, this.shake - dt * 1.8);
 
@@ -3636,12 +3865,12 @@ export class TrayekEropaEngine {
         this.airPressure = Math.min(100, this.airPressure + 1.4 * dt);
       }
 
-      // 3-Stage Retarder / Exhaust Brake (smooth hill speed control, zero air drain!)
-      const retarderDecel = [0, 0.95, 1.85, 2.95][this.retarderLevel];
+      // ON/OFF Rem Angin / Exhaust Brake (smooth progressive deceleration, never slams to a halt!)
+      const retarderDecel = [0, 1.35, 2.35, 3.15][this.retarderLevel];
       const drag =
         (0.16 +
           this.speed * this.speed * 0.0024 +
-          (this.retarderLevel > 0 && driveGas < 0.05 && Math.abs(this.speed) > 0.5 ? retarderDecel : 0)) *
+          (this.retarderLevel > 0 && driveGas < 0.05 && Math.abs(this.speed) > 0.6 ? retarderDecel : 0)) *
         dt;
       if (!this.airBrake) {
         this.speed += -this.currentSlope * 5.6 * dt;
@@ -3806,6 +4035,8 @@ export class TrayekEropaEngine {
         this.safetyScore = Math.max(0, this.safetyScore - 2);
         this.harshCooldown = 7.5;
         this.audio.playFineAlert();
+        this.audio.playNpcReaction('warn');
+        this.speakRandomNpc(NPC_BRAKE_LINES, 0.9, 1.24);
         this.toast(`Mengemudi terlalu kasar! −${formatRp(15000)}`, 'warning');
       }
 
@@ -3855,6 +4086,13 @@ export class TrayekEropaEngine {
             wp.group.visible = false;
             this.spawnWalkingPassenger(startW, doorWorld, wp.color, wp.skin);
           }
+          if (down > 0) {
+            this.audio.playNpcReaction('alight');
+            this.speakRandomNpc(NPC_ALIGHT_LINES, 0.9, 1.22);
+          } else if (up > 0) {
+            this.audio.playNpcReaction('board');
+            this.speakRandomNpc(NPC_BOARD_LINES, 0.9, 1.22);
+          }
         }
         this.stopServiceTimer += dt;
         if (this.stopServiceTimer >= 1.9) {
@@ -3892,6 +4130,9 @@ export class TrayekEropaEngine {
           this.sessionStops += 1;
           this.recalcLevel();
           this.audio.playFareChime();
+          if (poi.kind === 'stop' && up > 0) {
+            this.audio.playNpcReaction('board');
+          }
           this.unlockAchievement('first_stop');
           if (this.missionMode === 'akap') this.unlockAchievement('akap_driver');
           if (this.clockHour >= 20 || this.clockHour < 5) this.unlockAchievement('night_owl');
@@ -3944,21 +4185,31 @@ export class TrayekEropaEngine {
     this.bus.body.rotation.set(this.bodyPitch, 0, this.bodyRoll);
     this.bus.body.position.y = this.kneelY + this.suspY;
 
-    // Visible front radiator steam / smoke when engine is damaged
+    // Compute rear exhaust/engine world position accurately (supports slopes & articulated trailer rear)
+    const rearRef = this.bus.trailerRoot && spec.trailerLength ? this.bus.trailerRoot : this.bus.root;
+    const rearYaw = this.bus.trailerRoot && spec.trailerLength ? this.trailerHeading : this.heading;
+    const rfx = Math.sin(rearYaw);
+    const rfz = Math.cos(rearYaw);
+
+    // Visible rear engine-bay smoke when engine is damaged (real buses are rear-engine!)
     if (health.engine < 60 && (this.engineOn || this.mode === 'playing')) {
       this.damageSmokeAccum += dt;
       const dInterval = health.engine < 35 ? 0.085 : 0.16;
       if (this.damageSmokeAccum >= dInterval) {
         this.damageSmokeAccum = 0;
-        const hoodX = this.pos.x + fx * (this.bus.frontOffsetZ - 0.35);
-        const hoodZ = this.pos.z + fz * (this.bus.frontOffsetZ - 0.35);
+        _v1.set(
+          (Math.random() - 0.5) * (spec.width * 0.58),
+          1.12,
+          this.bus.exhaustLocalPos.z + 0.1,
+        ).applyEuler(rearRef.rotation).add(rearRef.position);
+        const driftBack = Math.max(0.55, Math.abs(this.speed) * 0.18);
         this.spawnPuff(
-          hoodX + (Math.random() - 0.5) * 0.9,
-          this.pos.y + 1.45,
-          hoodZ + (Math.random() - 0.5) * 0.9,
-          (Math.random() - 0.5) * 0.7,
-          1.35 + Math.random() * 0.65,
-          (Math.random() - 0.5) * 0.7,
+          _v1.x,
+          _v1.y,
+          _v1.z,
+          -rfx * driftBack + (Math.random() - 0.5) * 0.6,
+          1.25 + Math.random() * 0.6,
+          -rfz * driftBack + (Math.random() - 0.5) * 0.6,
           health.engine < 35 ? '#1e293b' : '#cbd5e1',
           1.15,
           0.62,
@@ -3991,15 +4242,15 @@ export class TrayekEropaEngine {
       const interval = this.engineStarting ? 0.09 : throttledNow ? 0.075 : 0.24;
       if (this.exhaustSpawnAccum >= interval) {
         this.exhaustSpawnAccum = 0;
-        _v1.copy(this.bus.exhaustLocalPos).applyAxisAngle(_yAxis, this.heading).add(this.pos);
+        _v1.copy(this.bus.exhaustLocalPos).applyEuler(rearRef.rotation).add(rearRef.position);
         const kick = Math.max(0.8, Math.abs(this.speed) * 0.22);
         this.spawnPuff(
           _v1.x,
           _v1.y + 0.04,
           _v1.z,
-          -fx * kick + (Math.random() - 0.5) * 0.45,
+          -rfx * kick + (Math.random() - 0.5) * 0.45,
           0.55 + Math.random() * 0.35,
-          -fz * kick + (Math.random() - 0.5) * 0.45,
+          -rfz * kick + (Math.random() - 0.5) * 0.45,
           this.engineStarting || throttledNow ? '#475569' : '#94a3b8',
           this.engineStarting ? 1.1 : 0.85,
           this.engineStarting ? 0.72 : throttledNow ? 0.65 : 0.42,
@@ -4189,6 +4440,42 @@ export class TrayekEropaEngine {
       dt,
       this.engineOn,
       isInReverseGear,
+      this.retarderLevel > 0,
+    );
+
+    // Lively Riau traffic soundscape, city ambience, and NPC crowd/passenger voices
+    let crowdNear = this.passengers > 0 ? Math.min(0.45, this.passengers / 38) : 0;
+    const activePoi = this.world.pois[this.nextPoiIdx];
+    if (activePoi) {
+      const pd = Math.hypot(this.pos.x - activePoi.stopPos.x, this.pos.z - activePoi.stopPos.z);
+      if (pd < 28) {
+        crowdNear = Math.max(crowdNear, (1 - pd / 28) * 0.95);
+      }
+    }
+    if (this.nearestWalkerDist < 24) {
+      crowdNear = Math.max(crowdNear, (1 - this.nearestWalkerDist / 24) * 0.55);
+    }
+    if (this.mode === 'playing' && this.passengers >= 3 && Math.abs(this.speed) > 3.5) {
+      this.npcCruiseTimer -= dt;
+      if (this.npcCruiseTimer <= 0) {
+        this.npcCruiseTimer = 26 + Math.random() * 20;
+        this.speakRandomNpc(NPC_CRUISE_LINES, 0.9, 1.24);
+      }
+    }
+    this.audio.updateWorldAmbience(
+      {
+        isPlaying: this.mode === 'playing',
+        trafficDensity: this.trafficMode === 'sepi' ? 0.35 : this.trafficMode === 'padat' ? 1.9 : 1.0,
+        isNight: this.clockHour >= 20 || this.clockHour < 5,
+        carDist: this.nearestCarDist,
+        carSpeed: this.nearestCarSpeed,
+        motoDist: this.nearestMotoDist,
+        motoSpeed: this.nearestMotoSpeed,
+        truckDist: this.nearestTruckDist,
+        truckSpeed: this.nearestTruckSpeed,
+        crowdNear,
+      },
+      dt,
     );
 
     const isCockpit = this.mode === 'playing' && this.cameraView === 1;
@@ -4210,10 +4497,10 @@ export class TrayekEropaEngine {
       const h = 5.2 + Math.sin(this.camPitchOffset) * dist * 0.52;
       _camGoal.set(midX + Math.sin(this.titleOrbit) * dist, this.pos.y + Math.max(1.8, h), midZ + Math.cos(this.titleOrbit) * dist);
       _lookGoal.set(midX, this.pos.y + 1.8, midZ);
-      this.camera.position.lerp(_camGoal, Math.min(1, 5 * dt));
-      _lookCur.lerp(_lookGoal, Math.min(1, 6 * dt));
+      this.camera.position.lerp(_camGoal, 1 - Math.exp(-5.5 * dt));
+      _lookCur.lerp(_lookGoal, 1 - Math.exp(-7 * dt));
       this.camera.lookAt(_lookCur);
-      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 54, 3, dt);
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 54, 3.5, dt);
       this.camera.updateProjectionMatrix();
     } else if (this.mode === 'garage') {
       if (!isDraggingCam && camIdleMs > 3200) this.garageOrbit += dt * 0.34;
@@ -4221,16 +4508,16 @@ export class TrayekEropaEngine {
       const h = 3.8 + Math.sin(this.camPitchOffset) * dist * 0.55;
       _camGoal.set(midX + Math.sin(this.garageOrbit) * dist, this.pos.y + Math.max(1.6, h), midZ + Math.cos(this.garageOrbit) * dist);
       _lookGoal.set(midX, this.pos.y + 1.75, midZ);
-      this.camera.position.lerp(_camGoal, Math.min(1, 6 * dt));
-      _lookCur.lerp(_lookGoal, Math.min(1, 7 * dt));
+      this.camera.position.lerp(_camGoal, 1 - Math.exp(-6.5 * dt));
+      _lookCur.lerp(_lookGoal, 1 - Math.exp(-8 * dt));
       this.camera.lookAt(_lookCur);
-      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 50, 3, dt);
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 50, 3.5, dt);
       this.camera.updateProjectionMatrix();
     } else if (this.cameraView === 0) {
       // Gently re-center behind bus only after idling >4.5s while cruising forward
       if (!isDraggingCam && camIdleMs > 4500 && this.speed > 5.0) {
-        this.camYawOffset = THREE.MathUtils.damp(this.camYawOffset, 0, 1.35, dt);
-        this.camPitchOffset = THREE.MathUtils.damp(this.camPitchOffset, 0, 1.25, dt);
+        this.camYawOffset = THREE.MathUtils.damp(this.camYawOffset, 0, 1.5, dt);
+        this.camPitchOffset = THREE.MathUtils.damp(this.camPitchOffset, 0, 1.4, dt);
       }
       const followDist = (spec.type === 'articulated' ? 20 : spec.length + 7.5) * this.camZoom;
       const baseH = spec.type === 'doubledecker' ? 8.2 : 6.4;
@@ -4240,10 +4527,10 @@ export class TrayekEropaEngine {
       const cFz = Math.cos(totalYaw);
       _camGoal.set(midX - cFx * followDist + shakeX, this.pos.y + followH + shakeY, midZ - cFz * followDist);
       _lookGoal.set(midX + fx * 3.5 + cFx * 4.5, this.pos.y + 2.1, midZ + fz * 3.5 + cFz * 4.5);
-      this.camera.position.lerp(_camGoal, Math.min(1, (isDraggingCam ? 12 : 6.5) * dt));
-      _lookCur.lerp(_lookGoal, Math.min(1, (isDraggingCam ? 14 : 8) * dt));
+      this.camera.position.lerp(_camGoal, 1 - Math.exp(-(isDraggingCam ? 16 : 7.5) * dt));
+      _lookCur.lerp(_lookGoal, 1 - Math.exp(-(isDraggingCam ? 18 : 9.5) * dt));
       this.camera.lookAt(_lookCur);
-      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 62 + Math.min(10, Math.abs(this.speed) * 0.45), 4, dt);
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 62 + Math.min(10, Math.abs(this.speed) * 0.45), 4.5, dt);
       this.camera.updateProjectionMatrix();
     } else if (this.cameraView === 1) {
       // Human-neck stabilized cockpit view: rock-steady horizon on flat roads, subtle suspension feel on real bumps!
@@ -4287,14 +4574,14 @@ export class TrayekEropaEngine {
       this.bus.body.localToWorld(_v1);
       _v2.set(-1.1, 1.4, this.bus.frontOffsetZ - 1.8);
       this.bus.body.localToWorld(_v2);
-      this.camera.position.lerp(_v1, Math.min(1, (isDraggingCam ? 12 : 6) * dt));
+      this.camera.position.lerp(_v1, 1 - Math.exp(-(isDraggingCam ? 16 : 7) * dt));
       this.camera.lookAt(_v2);
     } else {
       if (!isDraggingCam && camIdleMs > 3800) this.orbitAngle += dt * 0.3;
       const dist = (spec.type === 'articulated' ? 21 : 16) * this.camZoom;
       const h = Math.max(1.8, 5.6 + Math.sin(this.camPitchOffset) * dist * 0.62);
       _camGoal.set(midX + Math.sin(this.orbitAngle) * dist, this.pos.y + h, midZ + Math.cos(this.orbitAngle) * dist);
-      this.camera.position.lerp(_camGoal, Math.min(1, (isDraggingCam ? 12 : 6) * dt));
+      this.camera.position.lerp(_camGoal, 1 - Math.exp(-(isDraggingCam ? 16 : 7) * dt));
       this.camera.lookAt(midX, this.pos.y + 2.0, midZ);
     }
 
@@ -4694,6 +4981,12 @@ export class TrayekEropaEngine {
       navDistanceM: this.navDistanceM,
       navTargetStreet: this.navTargetStreet,
       navVoiceEnabled: this.navVoice.isEnabled(),
+      tvOn: this.tvOn,
+      musicOn: this.save.preferences.audio?.musicOn ?? false,
+      airServiceBrakeOn: this.retarderLevel > 0,
+      shiftCloseDue: this.shiftCloseDue,
+      overtimeActive: this.overtimeActive,
+      audioMixer: this.save.preferences.audio ?? { ...DEFAULT_AUDIO_MIXER },
     });
   }
 

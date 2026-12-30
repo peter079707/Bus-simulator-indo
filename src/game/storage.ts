@@ -1,5 +1,6 @@
 import {
   BUS_SPECS,
+  DEFAULT_AUDIO_MIXER,
   DEFAULT_HEALTH,
   createDefaultMod,
   type BusHealthState,
@@ -58,6 +59,7 @@ export function createDefaultSave(): SaveData {
       autoHeadlights: true,
       trafficDensity: 1.0,
       trafficMode: 'normal',
+      audio: { ...DEFAULT_AUDIO_MIXER },
     },
   };
 }
@@ -139,6 +141,28 @@ export function loadSaveData(): SaveData {
           ...fallback.preferences.manualGearOverride,
           ...(parsed.preferences?.manualGearOverride ?? {}),
         },
+        audio: (() => {
+          const a = parsed.preferences?.audio;
+          const clamp01 = (v: unknown, def: number) =>
+            typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : def;
+          return {
+            master: clamp01(a?.master, DEFAULT_AUDIO_MIXER.master),
+            bus: clamp01(a?.bus, DEFAULT_AUDIO_MIXER.bus),
+            music: clamp01(a?.music, DEFAULT_AUDIO_MIXER.music),
+            voice: clamp01(a?.voice, DEFAULT_AUDIO_MIXER.voice),
+            tv: clamp01(a?.tv, DEFAULT_AUDIO_MIXER.tv),
+            ambience: clamp01(a?.ambience, DEFAULT_AUDIO_MIXER.ambience),
+            npc: clamp01(a?.npc, DEFAULT_AUDIO_MIXER.npc),
+            musicOn: typeof a?.musicOn === 'boolean' ? a.musicOn : DEFAULT_AUDIO_MIXER.musicOn,
+            musicTrack:
+              a?.musicTrack === 'melayu' ||
+              a?.musicTrack === 'pop_lintas' ||
+              a?.musicTrack === 'dangdut' ||
+              a?.musicTrack === 'lofi_malam'
+                ? a.musicTrack
+                : DEFAULT_AUDIO_MIXER.musicTrack,
+          };
+        })(),
       },
     };
   } catch {

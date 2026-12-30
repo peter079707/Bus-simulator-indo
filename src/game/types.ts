@@ -125,6 +125,39 @@ export interface Achievement {
   unlocked: boolean;
 }
 
+export type MusicTrackId = 'melayu' | 'pop_lintas' | 'dangdut' | 'lofi_malam';
+
+export const MUSIC_TRACKS: { id: MusicTrackId; label: string; desc: string }[] = [
+  { id: 'melayu', label: 'Zapin Melayu', desc: 'Nuansa Riau & gambus' },
+  { id: 'pop_lintas', label: 'Pop Lintas', desc: 'Santai perjalanan' },
+  { id: 'dangdut', label: 'Dangdut Santai', desc: 'Kendang ceria' },
+  { id: 'lofi_malam', label: 'Lo-Fi Malam', desc: 'Tenang & adem' },
+];
+
+export interface AudioMixerSettings {
+  master: number; // 0..1
+  bus: number; // 0..1 (engine, horn, air brake, tires, doors)
+  music: number; // 0..1 (cabin radio/backsound soundtrack)
+  voice: number; // 0..1 (navigation voice assistant)
+  tv: number; // 0..1 (cabin TV audio when TV ON)
+  ambience: number; // 0..1 (traffic vehicles & street ambience)
+  npc: number; // 0..1 (NPC passenger voices & halte crowd)
+  musicOn: boolean;
+  musicTrack: MusicTrackId;
+}
+
+export const DEFAULT_AUDIO_MIXER: AudioMixerSettings = {
+  master: 0.94,
+  bus: 0.95,
+  music: 0.42,
+  voice: 1.0,
+  tv: 0.45,
+  ambience: 0.85,
+  npc: 0.92,
+  musicOn: true,
+  musicTrack: 'melayu',
+};
+
 export interface SaveData {
   money: number; // Rupiah
   ownedBusIds: string[];
@@ -165,6 +198,7 @@ export interface SaveData {
     autoHeadlights: boolean;
     trafficDensity: number;
     trafficMode: TrafficDensityMode;
+    audio: AudioMixerSettings;
   };
 }
 
@@ -291,6 +325,12 @@ export interface HudSnapshot {
   navDistanceM: number;
   navTargetStreet: string;
   navVoiceEnabled: boolean;
+  tvOn: boolean;
+  musicOn: boolean;
+  airServiceBrakeOn: boolean;
+  shiftCloseDue: boolean;
+  overtimeActive: boolean;
+  audioMixer: AudioMixerSettings;
 }
 
 export type NavAction =
