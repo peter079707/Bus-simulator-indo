@@ -15,6 +15,7 @@ import {
   DEFAULT_AUDIO_MIXER,
   DEFAULT_HEALTH,
   MOD_PRICES,
+  MUSIC_TRACKS,
   ROOM_ITEMS,
   createDefaultMod,
   formatRp,
@@ -369,6 +370,8 @@ export class TrayekEropaEngine {
   private frameId = 0;
   private lastTime = 0;
   private hudAccum = 0;
+  private cockpitDisplayAccum = 0;
+  private clutchPress = 0;
   private mirrorFrame = 0;
   private saveAccum = 0;
   private streamAccum = 0;
@@ -1428,6 +1431,12 @@ export class TrayekEropaEngine {
     return this.dailyPiket;
   }
 
+  private ensureFullFuelForActiveBus(): void {
+    const spec = this.bus?.spec ?? BUS_SPECS.find((b) => b.id === this.save.activeBusId);
+    if (!spec) return;
+    this.save.busFuel[spec.id] = spec.fuelCapacity;
+  }
+
   /** Berangkat dari rumah menuju Kantor Pool untuk Ceklok In */
   public startCommuteToPool(): void {
     this.audio.unlock();
@@ -1444,6 +1453,9 @@ export class TrayekEropaEngine {
     this.onModeChange?.('playing');
     this.previewBusId = null;
     this.spawnBus(this.save.activeBusId);
+    this.ensureFullFuelForActiveBus();
+    persistSaveData(this.save);
+    this.onSaveChange({ ...this.save });
     // Start slightly before the Kantor Pool depot (commuting from home area!)
     const commuteSample = this.world.sampleAt(0.955);
     this.pos.copy(commuteSample.point).addScaledVector(commuteSample.right, 4.0);
@@ -1461,8 +1473,8 @@ export class TrayekEropaEngine {
     this.engineOn = false;
     this.engineStarting = false;
     this.starterTimer = 0;
-    this.toast(`Hari ${this.dailyPiket.day}: Berangkat menuju Kantor Pool untuk Ceklok In!`, 'info');
-    this.navVoice.speak(`Selamat pagi. Menuju kantor pool untuk ceklok masuk dan mengambil tugas rute hari ini.`);
+    this.toast(`Hari ${this.dailyPiket.day}: BBM Full 100% · Menuju Kantor Pool untuk Ceklok In!`, 'info');
+    this.navVoice.speak(`Selamat pagi. BBM sudah terisi penuh. Menuju kantor pool untuk ceklok masuk dan mengambil tugas rute hari ini.`);
     this.emitHud();
   }
 
@@ -1476,14 +1488,17 @@ export class TrayekEropaEngine {
     this.piketStopsDone = 0;
     this.stopServed = false;
     this.stopServiceTimer = 0;
+    this.ensureFullFuelForActiveBus();
+    persistSaveData(this.save);
+    this.onSaveChange({ ...this.save });
     this.nextPoiIdx = Math.min(1, this.world.pois.length - 1);
     this.updatePoiBeacons();
     this.updateLedToNextPoi();
     this.toast(
-      `Ceklok In ${this.ceklokTime} · Tugas Piket: ${this.dailyPiket.routeTitle}`,
+      `Ceklok In ${this.ceklokTime} · BBM Full 100% · Tugas: ${this.dailyPiket.routeTitle}`,
       'success',
     );
-    this.navVoice.speak(`Absen masuk tercatat pukul ${this.ceklokTime}. Tugas hari ini rute ${this.dailyPiket.routeTitle}. Selamat bertugas.`);
+    this.navVoice.speak(`Absen masuk tercatat pukul ${this.ceklokTime}. BBM sudah dipastikan penuh. Tugas hari ini rute ${this.dailyPiket.routeTitle}. Selamat bertugas.`);
     this.emitHud();
   }
 
@@ -1512,10 +1527,11 @@ export class TrayekEropaEngine {
     this.shiftClosePrompted = false;
     this.overtimeActive = false;
     this.clockHour = this.dailyPiket.shiftStartHour;
+    this.ensureFullFuelForActiveBus();
     this.audio.playRestChime();
     persistSaveData(this.save);
     this.onSaveChange({ ...this.save });
-    this.toast(`Shift selesai! Gaji + Bonus (+${formatRp(total)})`, 'success');
+    this.toast(`Shift selesai! Gaji + Bonus (+${formatRp(total)}) · BBM diisi Full untuk besok`, 'success');
     this.setMode('title');
     this.emitHud();
     return { salary, safetyBonus, total };
@@ -1653,10 +1669,13 @@ export class TrayekEropaEngine {
       if (this.shiftStage === 'home') {
         this.shiftStage = 'duty';
         this.piketStopsDone = 0;
+        this.ensureFullFuelForActiveBus();
+        persistSaveData(this.save);
+        this.onSaveChange({ ...this.save });
       }
-      this.toast(`Rute: ${this.world.route.title} — ketuk Starter untuk menyalakan mesin!`, 'info');
+      this.toast(`Rute: ${this.world.route.title} · BBM Full 100% — ketuk Starter!`, 'info');
       this.lastNavVoiceKey = '';
-      this.navVoice.speak(`Rute ${this.world.route.title}. Nyalakan mesin untuk memulai perjalanan.`);
+      this.navVoice.speak(`Rute ${this.world.route.title}. BBM penuh. Nyalakan mesin untuk memulai perjalanan.`);
     } else if (!this.engineOn) {
       this.toast('Mesin mati — ketuk Starter untuk mulai berjalan', 'info');
     } else {
@@ -2116,7 +2135,7 @@ export class TrayekEropaEngine {
 
   public cycleCamera(): void {
     this.audio.unlock();
-    this.cameraView = ((this.cameraView + 1) % 4) as CameraView;
+    this.cameraView = ((this.cameraView + 1) % 5) as CameraView;
     this.camYawOffset = 0;
     this.camPitchOffset = 0;
     this.camZoom = 1.0;
@@ -2182,10 +2201,10 @@ export class TrayekEropaEngine {
     } else if (this.cameraView === 3) {
       this.orbitAngle -= dx * 0.0075;
       this.camPitchOffset = THREE.MathUtils.clamp(this.camPitchOffset + dy * 0.005, -0.28, 0.85);
-    } else if (this.cameraView === 1) {
-      // Cockpit: look left/right at side mirrors & up/down inside cabin
-      this.camYawOffset = THREE.MathUtils.clamp(this.camYawOffset - dx * 0.006, -1.85, 1.85);
-      this.camPitchOffset = THREE.MathUtils.clamp(this.camPitchOffset - dy * 0.0045, -0.38, 0.45);
+    } else if (this.cameraView === 1 || this.cameraView === 4) {
+      // Cockpit / Full Cabin Interior: look freely at pedals, tablet, levers, mirrors & passenger deck!
+      this.camYawOffset = THREE.MathUtils.clamp(this.camYawOffset - dx * 0.006, -2.6, 2.6);
+      this.camPitchOffset = THREE.MathUtils.clamp(this.camPitchOffset - dy * 0.005, -0.88, 0.58);
     } else {
       // Chase & Door: free 360-degree orbit around the bus!
       this.camYawOffset -= dx * 0.0072;
@@ -4303,17 +4322,29 @@ export class TrayekEropaEngine {
     });
     this.bus.steeringWheel.rotation.z = -this.steerAngle * 10;
 
-    // Animated 3D interior levers & floor pedals
+    // Animated 3D interior levers & all 3 floor pedals (Kopling, Rem, Gas)
     this.bus.airBrakeLever.rotation.x = THREE.MathUtils.damp(
       this.bus.airBrakeLever.rotation.x,
-      this.airBrake ? -0.58 : 0.14,
+      this.airBrake ? -0.6 : 0.16,
+      14,
+      dt,
+    );
+    this.bus.retarderLever.rotation.x = THREE.MathUtils.damp(
+      this.bus.retarderLever.rotation.x,
+      this.retarderLevel > 0 ? 0.18 + this.retarderLevel * 0.14 : -0.18,
       14,
       dt,
     );
     const inRevNow = this.manualGear ? this.gearIndex === -1 : this.autoDriveMode === 'R';
     const inNeuNow = this.manualGear ? this.gearIndex === 0 : this.autoDriveMode === 'N';
-    const leverTargetX = inRevNow ? -0.34 : inNeuNow ? 0 : 0.28;
+    const leverTargetX = inRevNow ? -0.32 : inNeuNow ? 0 : this.gearIndex % 2 === 1 ? 0.28 : -0.26;
+    const leverTargetZ = inRevNow ? -0.2 : inNeuNow ? 0 : this.gearIndex <= 2 ? 0.14 : this.gearIndex >= 5 ? -0.14 : 0;
     this.bus.gearLever.rotation.x = THREE.MathUtils.damp(this.bus.gearLever.rotation.x, leverTargetX, 12, dt);
+    this.bus.gearLever.rotation.z = THREE.MathUtils.damp(this.bus.gearLever.rotation.z, leverTargetZ, 12, dt);
+
+    const clutchTarget = this.shiftTimer > 0 || (this.manualGear && inNeuNow && Math.abs(this.speed) < 0.8) ? 1 : 0;
+    this.clutchPress = THREE.MathUtils.damp(this.clutchPress, clutchTarget, 14, dt);
+    this.bus.clutchPedalMesh.rotation.x = 0.46 + this.clutchPress * 0.34;
     this.bus.gasPedalMesh.rotation.x = 0.52 + this.gasPedal * 0.34;
     this.bus.brakePedalMesh.rotation.x = 0.48 + this.brakePedal * 0.36;
 
@@ -4478,10 +4509,57 @@ export class TrayekEropaEngine {
       dt,
     );
 
-    const isCockpit = this.mode === 'playing' && this.cameraView === 1;
+    const isCockpit = this.mode === 'playing' && (this.cameraView === 1 || this.cameraView === 4);
     this.bus.extGroup.visible = !isCockpit;
     this.bus.cabGroup.visible = isCockpit;
     this.bus.root.updateMatrixWorld(true);
+
+    // Refresh live Digital Instrument Cluster, Angled Multimedia Tablet & Cabin TV (~10 Hz)
+    if (isCockpit) {
+      this.cockpitDisplayAccum += dt;
+      if (this.cockpitDisplayAccum >= 0.1) {
+        this.cockpitDisplayAccum = 0;
+        const hh = Math.floor(((this.clockHour % 24) + 24) % 24);
+        const mm = Math.floor((this.clockHour - Math.floor(this.clockHour)) * 60);
+        const activePoiObj = this.world.pois[this.nextPoiIdx];
+        const poiDistM = activePoiObj
+          ? Math.hypot(this.pos.x - activePoiObj.stopPos.x, this.pos.z - activePoiObj.stopPos.z)
+          : 0;
+        const curFuelPct = (Math.max(0, this.save.busFuel[spec.id] ?? spec.fuelCapacity) / spec.fuelCapacity) * 100;
+        const trackMeta = MUSIC_TRACKS.find((t) => t.id === (this.save.preferences.audio?.musicTrack ?? 'melayu'));
+        const curStreet = getStreetNameAtU(
+          this.world.route,
+          this.world.findClosest(this.pos.x, this.pos.z, this.pos.y).sample.u,
+        );
+        this.bus.updateCockpitDisplays({
+          speedKmh: Math.abs(this.speed) * 3.6,
+          rpmRatio: this.engineOn ? this.rpmRatio : 0.05,
+          gearLabel: this.manualGear
+            ? this.gearIndex === -1
+              ? 'R'
+              : this.gearIndex === 0
+              ? 'N'
+              : String(this.gearIndex)
+            : this.autoDriveMode,
+          fuelPct: curFuelPct,
+          airBar: 4.5 + (this.airPressure / 100) * 5.2,
+          blinker: this.blinker,
+          headlights: this.headlightsActive,
+          airBrake: this.airBrake,
+          retarderOn: this.retarderLevel > 0,
+          doorsOpen: this.doorsOpen,
+          clockStr: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+          poiName: activePoiObj?.name ?? 'Terminal',
+          poiDistM,
+          streetName: curStreet,
+          musicOn: this.save.preferences.audio?.musicOn ?? false,
+          musicLabel: trackMeta?.label ?? 'Zapin Melayu',
+          tvOn: this.tvOn,
+          acLevel: mods.acLevel,
+          timeSec: this.worldTime,
+        });
+      }
+    }
 
     const midX = this.pos.x + fx * this.bus.midOffsetZ;
     const midZ = this.pos.z + fz * this.bus.midOffsetZ;
@@ -4532,24 +4610,33 @@ export class TrayekEropaEngine {
       this.camera.lookAt(_lookCur);
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 62 + Math.min(10, Math.abs(this.speed) * 0.45), 4.5, dt);
       this.camera.updateProjectionMatrix();
-    } else if (this.cameraView === 1) {
-      // Human-neck stabilized cockpit view: rock-steady horizon on flat roads, subtle suspension feel on real bumps!
-      const eyeY = spec.type === 'doubledecker' ? 2.58 : 2.48;
-      _v1.set(0.62, eyeY + this.kneelY + this.suspY * 0.45, this.bus.frontOffsetZ - 1.72);
+    } else if (this.cameraView === 1 || this.cameraView === 4) {
+      const isFullCabin = this.cameraView === 4;
+      // Full Cabin Interior view pulls back slightly with wide FOV to showcase tablet, wheel, levers, pedals & aisle!
+      const baseEyeX = isFullCabin ? 0.22 : 0.62;
+      const baseEyeY = isFullCabin
+        ? spec.type === 'doubledecker' ? 2.52 : 2.42
+        : spec.type === 'doubledecker' ? 2.58 : 2.48;
+      const baseEyeZ = isFullCabin ? this.bus.frontOffsetZ - 2.68 : this.bus.frontOffsetZ - 1.72;
+      _v1.set(baseEyeX, baseEyeY + this.kneelY + this.suspY * 0.45, baseEyeZ);
       this.bus.root.localToWorld(_v1);
-      const lookDist = 14;
-      const lx = Math.sin(this.camYawOffset) * Math.cos(this.camPitchOffset) * lookDist;
-      const ly = Math.sin(this.camPitchOffset) * lookDist;
-      const lz = Math.cos(this.camYawOffset) * Math.cos(this.camPitchOffset) * lookDist;
+      const lookDist = isFullCabin ? 9 : 14;
+      const defaultPitch = isFullCabin ? -0.22 : -0.02;
+      const effPitch = this.camPitchOffset + defaultPitch;
+      const lx = Math.sin(this.camYawOffset) * Math.cos(effPitch) * lookDist;
+      const ly = Math.sin(effPitch) * lookDist;
+      const lz = Math.cos(this.camYawOffset) * Math.cos(effPitch) * lookDist;
       _v2.set(
-        0.58 - lx,
-        (spec.type === 'doubledecker' ? 2.28 : 2.18) + this.kneelY + this.suspY * 0.35 + ly - this.bodyPitch * 4.5,
-        this.bus.frontOffsetZ - 1.72 + lz,
+        (isFullCabin ? 0.44 : 0.58) - lx,
+        baseEyeY - 0.14 + this.kneelY + this.suspY * 0.35 + ly - this.bodyPitch * 4.5,
+        baseEyeZ + lz,
       );
       this.bus.root.localToWorld(_v2);
-      this.camera.position.set(_v1.x + shakeX * 0.3, _v1.y + shakeY * 0.3, _v1.z);
+      this.camera.position.lerp(_v1, 1 - Math.exp(-12 * dt));
+      this.camera.position.x += shakeX * 0.25;
+      this.camera.position.y += shakeY * 0.25;
       this.camera.lookAt(_v2);
-      this.camera.fov = 72;
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, isFullCabin ? 82 : 74, 8, dt);
       this.camera.updateProjectionMatrix();
       if (this.mirrorRT && this.mirrorFrame % 2 === 0) {
         _v1.set(spec.width / 2 + 0.35, 2.4, this.bus.frontOffsetZ - 0.5);

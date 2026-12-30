@@ -35,9 +35,11 @@ export interface BuiltBus {
   spotTarget: THREE.Object3D;
   cabinLight: THREE.PointLight;
   airBrakeLever: THREE.Group;
+  retarderLever: THREE.Group;
   gearLever: THREE.Group;
-  gasPedalMesh: THREE.Mesh;
-  brakePedalMesh: THREE.Mesh;
+  clutchPedalMesh: THREE.Group;
+  gasPedalMesh: THREE.Group;
+  brakePedalMesh: THREE.Group;
   ledSignTex: THREE.CanvasTexture;
   paintMaterials: THREE.MeshPhysicalMaterial[];
   interiorMaterials: THREE.MeshStandardMaterial[];
@@ -53,7 +55,30 @@ export interface BuiltBus {
   exhaustLocalPos: THREE.Vector3;
   applyMods: (mods: BusModState) => void;
   setDestination: (lineCode: string, text: string) => void;
+  updateCockpitDisplays: (state: CockpitDisplayState) => void;
   dispose: () => void;
+}
+
+export interface CockpitDisplayState {
+  speedKmh: number;
+  rpmRatio: number;
+  gearLabel: string;
+  fuelPct: number;
+  airBar: number;
+  blinker: 'off' | 'left' | 'right' | 'hazard';
+  headlights: boolean;
+  airBrake: boolean;
+  retarderOn: boolean;
+  doorsOpen: boolean;
+  clockStr: string;
+  poiName: string;
+  poiDistM: number;
+  streetName: string;
+  musicOn: boolean;
+  musicLabel: string;
+  tvOn: boolean;
+  acLevel: number;
+  timeSec: number;
 }
 
 /**
@@ -664,17 +689,228 @@ export function buildBusModel(
   spotRight.target = spotTarget;
   if (includeSpotlights) root.add(spotLeft, spotRight);
 
-  // --- 6. COCKPIT INTERIOR + MULTIMEDIA TV MODS ---
-  const dashBase = new THREE.Mesh(new THREE.BoxGeometry(W - 0.14, 0.68, 1.02), interiorMat);
-  dashBase.position.set(0, 1.4, frontZ - 0.68);
+  // --- 6. DETAILED EURO/BUSSID COCKPIT INTERIOR + TABLET + LEVERS + 3 PEDALS ---
+  const softDashMat = new THREE.MeshStandardMaterial({ color: '#1b2330', roughness: 0.78, metalness: 0.08 });
+  const carbonMat = new THREE.MeshStandardMaterial({ color: '#11161f', roughness: 0.34, metalness: 0.42 });
+  const brushedAluMat = new THREE.MeshStandardMaterial({ color: '#94a3b8', roughness: 0.28, metalness: 0.82 });
+  const leatherDarkMat = new THREE.MeshStandardMaterial({ color: '#181c22', roughness: 0.62, metalness: 0.05 });
+  const matFloorMat = new THREE.MeshStandardMaterial({ color: '#171a1f', roughness: 0.94, metalness: 0.02 });
+  const redAccentMat = new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.38, metalness: 0.15 });
+  const blueAccentMat = new THREE.MeshStandardMaterial({ color: '#0284c7', roughness: 0.38, metalness: 0.25 });
+  const amberAccentMat = new THREE.MeshStandardMaterial({ color: '#f59e0b', roughness: 0.35, metalness: 0.22 });
+  const greenAccentMat = new THREE.MeshStandardMaterial({ color: '#16a34a', roughness: 0.42, metalness: 0.15 });
+
+  // Procedural live canvases for Digital Instrument Cluster, Angled Multimedia Tablet & Overhead Cabin TV
+  const clusterCanvas = document.createElement('canvas');
+  clusterCanvas.width = 512;
+  clusterCanvas.height = 192;
+  const clusterCtx = clusterCanvas.getContext('2d');
+  const clusterTex = new THREE.CanvasTexture(clusterCanvas);
+  clusterTex.colorSpace = THREE.SRGBColorSpace;
+  clusterTex.anisotropy = 8;
+
+  const tabletCanvas = document.createElement('canvas');
+  tabletCanvas.width = 512;
+  tabletCanvas.height = 320;
+  const tabletCtx = tabletCanvas.getContext('2d');
+  const tabletTex = new THREE.CanvasTexture(tabletCanvas);
+  tabletTex.colorSpace = THREE.SRGBColorSpace;
+  tabletTex.anisotropy = 8;
+
+  const tvCanvas = document.createElement('canvas');
+  tvCanvas.width = 384;
+  tvCanvas.height = 216;
+  const tvCtx = tvCanvas.getContext('2d');
+  const tvTex = new THREE.CanvasTexture(tvCanvas);
+  tvTex.colorSpace = THREE.SRGBColorSpace;
+  tvTex.anisotropy = 4;
+
+  // Textured cab floor + anti-slip footwell mat + aluminum heel plate
+  const cabFloor = new THREE.Mesh(new THREE.BoxGeometry(W - 0.12, 0.12, 4.4), matFloorMat);
+  cabFloor.position.set(0, 0.92, frontZ - 2.35);
+  cabGroup.add(cabFloor);
+
+  const footwellPlate = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.018, 0.56), brushedAluMat);
+  footwellPlate.position.set(0.64, 0.99, frontZ - 1.18);
+  cabGroup.add(footwellPlate);
+
+  // Inner cabin side lower panels & waist trim
+  for (const sx of [-1, 1]) {
+    const sideWall = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.95, 4.2), interiorMat);
+    sideWall.position.set(sx * (W / 2 - 0.06), 1.42, frontZ - 2.3);
+    cabGroup.add(sideWall);
+    const armRestRail = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.06, 1.8), leatherDarkMat);
+    armRestRail.position.set(sx * (W / 2 - 0.1), 1.9, frontZ - 1.4);
+    cabGroup.add(armRestRail);
+  }
+
+  // Ergonomic wrap-around Dashboard Console (multi-tier)
+  const dashBase = new THREE.Mesh(new THREE.BoxGeometry(W - 0.1, 0.62, 1.0), softDashMat);
+  dashBase.position.set(0, 1.38, frontZ - 0.64);
   cabGroup.add(dashBase);
 
-  const dashAccent = new THREE.Mesh(new THREE.BoxGeometry(W - 0.12, 0.1, 1.04), seatMat);
-  dashAccent.position.set(0, 1.72, frontZ - 0.68);
-  cabGroup.add(dashAccent);
+  const dashTopCowl = new THREE.Mesh(new THREE.BoxGeometry(W - 0.08, 0.1, 1.06), leatherDarkMat);
+  dashTopCowl.position.set(0, 1.72, frontZ - 0.66);
+  cabGroup.add(dashTopCowl);
 
-  // Overhead Multimedia TV 1 & 2 (framed LED screens)
-  const tvMat = new THREE.MeshBasicMaterial({ color: '#38bdf8' });
+  const dashAccentStrip = new THREE.Mesh(new THREE.BoxGeometry(W - 0.14, 0.04, 0.04), brushedAluMat);
+  dashAccentStrip.position.set(0, 1.66, frontZ - 1.17);
+  cabGroup.add(dashAccentStrip);
+
+  const dashCarbonTrim = new THREE.Mesh(new THREE.BoxGeometry(1.12, 0.24, 0.05), carbonMat);
+  dashCarbonTrim.position.set(0.08, 1.54, frontZ - 1.15);
+  cabGroup.add(dashCarbonTrim);
+
+  // Driver-wrap wing panel on left side (for parking brake & rocker switches)
+  const sideWing = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.56, 1.05), softDashMat);
+  sideWing.position.set(W / 2 - 0.22, 1.38, frontZ - 1.32);
+  cabGroup.add(sideWing);
+
+  // Center console pedestal for H-pattern Gear Shifter + Retarder pod + e-Toll tray
+  const centerConsole = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.54, 1.24), softDashMat);
+  centerConsole.position.set(0.12, 1.28, frontZ - 1.28);
+  cabGroup.add(centerConsole);
+  const consoleTop = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.04, 1.26), carbonMat);
+  consoleTop.position.set(0.12, 1.56, frontZ - 1.28);
+  cabGroup.add(consoleTop);
+
+  // Dashboard circular AC air vents (4 chrome-ringed louvers)
+  [-0.82, -0.34, 0.24, 1.02].forEach((vx) => {
+    const ventGroup = new THREE.Group();
+    ventGroup.position.set(vx, 1.62, frontZ - 1.16);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.052, 0.011, 8, 16), brushedAluMat);
+    const core = new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.046, 0.03, 12), darkTrimMat);
+    core.rotation.x = Math.PI / 2;
+    const slat = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.01, 0.04), brushedAluMat);
+    ventGroup.add(ring, core, slat);
+    cabGroup.add(ventGroup);
+  });
+
+  // Illuminated Rocker Switchboard Bank on dashboard left-center (8 switches)
+  const switchColors = ['#f59e0b', '#38bdf8', '#ef4444', '#22c55e', '#a855f7', '#06b6d4', '#facc15', '#fb7185'];
+  for (let si = 0; si < 8; si++) {
+    const row = Math.floor(si / 4);
+    const col = si % 4;
+    const sw = new THREE.Mesh(
+      new THREE.BoxGeometry(0.048, 0.068, 0.032),
+      new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.45 }),
+    );
+    sw.position.set(-0.08 + col * 0.068, 1.58 - row * 0.09, frontZ - 1.175);
+    const led = new THREE.Mesh(
+      new THREE.BoxGeometry(0.034, 0.014, 0.012),
+      new THREE.MeshBasicMaterial({ color: switchColors[si] }),
+    );
+    led.position.set(0, 0.02, -0.016);
+    sw.add(led);
+    cabGroup.add(sw);
+  }
+
+  // Cup holder + Iced Kopi O Riau glass on dashboard + e-Toll card slot
+  const cupHolder = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.048, 0.05, 14), darkTrimMat);
+  cupHolder.position.set(-0.62, 1.79, frontZ - 0.88);
+  const kopiCup = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.044, 0.035, 0.13, 12),
+    new THREE.MeshStandardMaterial({ color: '#78350f', roughness: 0.32 }),
+  );
+  kopiCup.position.y = 0.075;
+  const cupLid = new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.046, 0.015, 12), roofMat);
+  cupLid.position.y = 0.145;
+  const straw = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.09, 6), greenAccentMat);
+  straw.position.set(0.012, 0.18, 0);
+  straw.rotation.z = -0.18;
+  cupHolder.add(kopiCup, cupLid, straw);
+  cabGroup.add(cupHolder);
+
+  const eTollReader = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.04, 0.2), carbonMat);
+  eTollReader.position.set(-0.88, 1.78, frontZ - 0.96);
+  const eTollGlow = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.008, 0.12), new THREE.MeshBasicMaterial({ color: '#10b981' }));
+  eTollGlow.position.y = 0.022;
+  eTollReader.add(eTollGlow);
+  cabGroup.add(eTollReader);
+
+  // Driver's Ergonomic Air-Suspension Seat (behind driver camera eye)
+  const seatGroup = new THREE.Group();
+  seatGroup.position.set(0.62, 0.98, frontZ - 2.02);
+  const seatBasePed = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.34, 0.42), darkTrimMat);
+  seatBasePed.position.y = 0.17;
+  const seatCushion = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.12, 0.56), seatMat);
+  seatCushion.position.set(0, 0.38, 0.04);
+  const seatBack = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.78, 0.12), seatMat);
+  seatBack.position.set(0, 0.8, -0.2);
+  seatBack.rotation.x = -0.12;
+  const headrest = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.22, 0.11), leatherDarkMat);
+  headrest.position.set(0, 1.28, -0.26);
+  const bolsterL = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.62, 0.18), leatherDarkMat);
+  bolsterL.position.set(0.28, 0.74, -0.12);
+  const bolsterR = bolsterL.clone();
+  bolsterR.position.x = -0.28;
+  const beltStrap = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.72, 0.025), redAccentMat);
+  beltStrap.position.set(0.16, 0.78, -0.12);
+  beltStrap.rotation.z = 0.22;
+  seatGroup.add(seatBasePed, seatCushion, seatBack, headrest, bolsterL, bolsterR, beltStrap);
+  cabGroup.add(seatGroup);
+
+  // Entrance farebox / karcis tray on right front corner
+  const fareBox = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.76, 0.28), carbonMat);
+  fareBox.position.set(-W / 2 + 0.48, 1.36, frontZ - 1.56);
+  const fareTop = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.06, 0.22), amberAccentMat);
+  fareTop.position.y = 0.41;
+  fareBox.add(fareTop);
+  cabGroup.add(fareBox);
+
+  // Front Passenger Cabin Preview (2 rows of seats + handrail poles behind cockpit for full 360° interior view!)
+  const aisleStrip = new THREE.Mesh(
+    new THREE.BoxGeometry(0.76, 0.015, 2.8),
+    new THREE.MeshStandardMaterial({ color: '#1e3a5f', roughness: 0.85 }),
+  );
+  aisleStrip.position.set(0, 0.99, frontZ - 3.6);
+  cabGroup.add(aisleStrip);
+
+  for (let row = 0; row < 2; row++) {
+    const rz = frontZ - 2.95 - row * 0.92;
+    for (const sx of [-1, 1]) {
+      if (row === 0 && sx === 1) continue; // space behind driver seat
+      const pSeat = new THREE.Group();
+      pSeat.position.set(sx * (W / 2 - 0.56), 0.98, rz);
+      const pCush = new THREE.Mesh(new THREE.BoxGeometry(0.78, 0.1, 0.46), seatMat);
+      pCush.position.y = 0.36;
+      const pBack = new THREE.Mesh(new THREE.BoxGeometry(0.78, 0.62, 0.1), seatMat);
+      pBack.position.set(0, 0.68, -0.2);
+      const pLeg = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.34, 0.34), darkTrimMat);
+      pLeg.position.y = 0.17;
+      pSeat.add(pCush, pBack, pLeg);
+      cabGroup.add(pSeat);
+    }
+  }
+  for (const px of [-0.46, 0.46]) {
+    const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 2.25, 10), brushedAluMat);
+    pole.position.set(px, 2.1, frontZ - 2.65);
+    cabGroup.add(pole);
+  }
+
+  // Angled Multimedia Infotainment Tablet on Articulated Brushed-Metal Arm
+  const tabletMount = new THREE.Group();
+  tabletMount.position.set(0.06, 1.88, frontZ - 1.06);
+  const ramArm = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.24, 10), brushedAluMat);
+  ramArm.position.set(0, -0.14, 0.04);
+  ramArm.rotation.x = 0.4;
+  const tabletPivot = new THREE.Group();
+  tabletPivot.rotation.set(0.22, -0.32, 0);
+  const tabBody = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.29, 0.028), carbonMat);
+  const tabBezel = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.27, 0.01), glossBlackMat);
+  tabBezel.position.z = -0.014;
+  const tabScreen = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.415, 0.245),
+    new THREE.MeshBasicMaterial({ map: tabletTex }),
+  );
+  tabScreen.position.z = -0.021;
+  tabScreen.rotation.y = Math.PI;
+  tabletPivot.add(tabBody, tabBezel, tabScreen);
+  tabletMount.add(ramArm, tabletPivot);
+  cabGroup.add(tabletMount);
+
+  // Overhead Multimedia TV 1 & 2 (framed LED screens with live animated broadcast canvas!)
+  const tvMat = new THREE.MeshBasicMaterial({ map: tvTex });
   const tvBezelMat = new THREE.MeshStandardMaterial({ color: '#0f172a', roughness: 0.35, metalness: 0.55 });
   const tvFrontMesh = new THREE.Mesh(new THREE.BoxGeometry(0.98, 0.54, 0.08), tvBezelMat);
   const tvFrontScreen = new THREE.Mesh(new THREE.PlaneGeometry(0.88, 0.44), tvMat);
@@ -694,100 +930,444 @@ export function buildBusModel(
   tvRearMesh.visible = mods.tvLevel >= 2;
   extGroup.add(tvRearMesh);
 
+  // A-pillars with interior grab handles, top brow visor, sun shades & rear-view passenger mirror
   for (const px of [-W / 2 + 0.08, W / 2 - 0.08]) {
-    const aPillar = new THREE.Mesh(new THREE.BoxGeometry(0.11, 1.85, 0.14), glossBlackMat);
+    const aPillar = new THREE.Mesh(new THREE.BoxGeometry(0.11, 1.88, 0.14), glossBlackMat);
     aPillar.position.set(px, 2.48, frontZ - 0.16);
     aPillar.rotation.x = -0.14;
     cabGroup.add(aPillar);
+    const grab = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.52, 8), brushedAluMat);
+    grab.position.set(px * 0.92, 2.38, frontZ - 0.28);
+    grab.rotation.x = -0.14;
+    cabGroup.add(grab);
   }
-  const browVisor = new THREE.Mesh(new THREE.BoxGeometry(W, 0.34, 1.38), darkTrimMat);
+  const browVisor = new THREE.Mesh(new THREE.BoxGeometry(W, 0.34, 1.48), darkTrimMat);
   browVisor.position.set(0, 3.22, frontZ - 0.78);
   cabGroup.add(browVisor);
+
+  for (const sx of [-0.55, 0.62]) {
+    const sunShade = new THREE.Mesh(
+      new THREE.BoxGeometry(0.76, 0.18, 0.025),
+      new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.9 }),
+    );
+    sunShade.position.set(sx, 3.01, frontZ - 0.38);
+    sunShade.rotation.x = 0.24;
+    cabGroup.add(sunShade);
+  }
+
+  // Interior ceiling rear-view passenger mirror
+  const cabinMirror = new THREE.Group();
+  cabinMirror.position.set(0.0, 2.94, frontZ - 0.42);
+  const cmStem = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.18, 8), brushedAluMat);
+  cmStem.position.y = 0.1;
+  const cmBody = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.13, 0.04), glossBlackMat);
+  const cmGlass = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.38, 0.1),
+    new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.08, metalness: 0.92 }),
+  );
+  cmGlass.position.z = -0.022;
+  cmGlass.rotation.y = Math.PI;
+  cabinMirror.add(cmStem, cmBody, cmGlass);
+  cabGroup.add(cabinMirror);
 
   // Side mirrors inside cab (live render target)
   const mirrorLeftMat = new THREE.MeshBasicMaterial({ map: mirrorFallbackTex });
   const mirrorRightMat = new THREE.MeshBasicMaterial({ map: mirrorFallbackTex });
   const makeCabMirror = (x: number, mat: THREE.MeshBasicMaterial) => {
-    const housing = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.64, 0.12), glossBlackMat);
+    const housing = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.66, 0.12), glossBlackMat);
     housing.position.set(x, 2.38, frontZ - 0.22);
     housing.rotation.y = x > 0 ? -0.28 : 0.28;
-    const face = new THREE.Mesh(new THREE.PlaneGeometry(0.26, 0.56), mat);
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 0.58), mat);
     face.position.set(0, 0, -0.065);
     face.rotation.y = Math.PI;
     housing.add(face);
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.055, 0.055), brushedAluMat);
+    arm.position.set(x > 0 ? -0.18 : 0.18, 0.22, 0.05);
+    housing.add(arm);
     cabGroup.add(housing);
   };
   makeCabMirror(W / 2 + 0.18, mirrorLeftMat);
   makeCabMirror(-W / 2 - 0.18, mirrorRightMat);
 
-  // Contoured Steering Wheel with center airbag boss
+  // Steering Column Shroud + Ignition Key + Dual Stalks (Blinker Left / Wiper & Retarder Right)
+  const colShroud = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.22, 0.44), darkTrimMat);
+  colShroud.position.set(0.62, 1.78, frontZ - 1.0);
+  colShroud.rotation.x = -0.52;
+  cabGroup.add(colShroud);
+
+  const blinkerStalk = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.015, 0.22, 8), darkTrimMat);
+  blinkerStalk.rotation.z = Math.PI / 2;
+  blinkerStalk.position.set(0.8, 1.83, frontZ - 1.08);
+  const stalkTipL = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.014, 0.04, 8), amberAccentMat);
+  stalkTipL.rotation.z = Math.PI / 2;
+  stalkTipL.position.x = 0.1;
+  blinkerStalk.add(stalkTipL);
+  cabGroup.add(blinkerStalk);
+
+  const wiperStalk = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.015, 0.22, 8), darkTrimMat);
+  wiperStalk.rotation.z = Math.PI / 2;
+  wiperStalk.position.set(0.44, 1.83, frontZ - 1.08);
+  const stalkTipR = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.014, 0.04, 8), blueAccentMat);
+  stalkTipR.rotation.z = Math.PI / 2;
+  stalkTipR.position.x = -0.1;
+  wiperStalk.add(stalkTipR);
+  cabGroup.add(wiperStalk);
+
+  // Ignition key cylinder + fob
+  const keyFob = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.06, 0.016), redAccentMat);
+  keyFob.position.set(0.48, 1.73, frontZ - 1.12);
+  cabGroup.add(keyFob);
+
+  // Sculpted Leather Multi-Function Steering Wheel with red 12-o'clock stripe & chrome hub ring
   const steeringWheel = new THREE.Group();
-  steeringWheel.position.set(0.62, 1.88, frontZ - 1.18);
+  steeringWheel.position.set(0.62, 1.88, frontZ - 1.2);
   steeringWheel.rotation.x = -0.52;
-  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.31, 0.036, 12, 32), rubberMat);
-  const hubBoss = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.12, 0.06, 16), darkTrimMat);
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.31, 0.034, 14, 36), leatherDarkMat);
+  const topStripe = new THREE.Mesh(new THREE.TorusGeometry(0.31, 0.037, 10, 10, 0.18), redAccentMat);
+  topStripe.rotation.z = Math.PI / 2 - 0.09;
+  const hubBoss = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.125, 0.065, 18), darkTrimMat);
   hubBoss.rotation.x = Math.PI / 2;
-  const spokeH = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.048, 0.036), rimMat);
-  const spokeV = new THREE.Mesh(new THREE.BoxGeometry(0.052, 0.3, 0.036), rimMat);
+  const hubRing = new THREE.Mesh(new THREE.TorusGeometry(0.082, 0.008, 8, 22), brushedAluMat);
+  hubRing.position.z = -0.034;
+  const spokeH = new THREE.Mesh(new THREE.BoxGeometry(0.57, 0.056, 0.034), brushedAluMat);
+  const spokeV = new THREE.Mesh(new THREE.BoxGeometry(0.062, 0.3, 0.034), brushedAluMat);
   spokeV.position.y = -0.15;
-  steeringWheel.add(rim, hubBoss, spokeH, spokeV);
+  for (const bx of [-0.18, 0.18]) {
+    const thumbPod = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.048, 0.022), glossBlackMat);
+    thumbPod.position.set(bx, 0, -0.02);
+    steeringWheel.add(thumbPod);
+  }
+  steeringWheel.add(rim, topStripe, hubBoss, hubRing, spokeH, spokeV);
   cabGroup.add(steeringWheel);
 
-  // Subtle recessed instrument cluster & wiper/light steering stalks inside cockpit
+  // Recessed Digital Instrument Cluster Hood + Live CanvasTexture Gauge Screen
+  const clusterHood = new THREE.Mesh(new THREE.BoxGeometry(0.74, 0.25, 0.18), leatherDarkMat);
+  clusterHood.position.set(0.62, 1.9, frontZ - 0.88);
+  clusterHood.rotation.x = 0.22;
   const clusterPanel = new THREE.Mesh(
-    new THREE.BoxGeometry(0.64, 0.2, 0.08),
-    new THREE.MeshBasicMaterial({ color: '#0c1a2a' }),
+    new THREE.PlaneGeometry(0.64, 0.21),
+    new THREE.MeshBasicMaterial({ map: clusterTex }),
   );
-  clusterPanel.position.set(0.62, 1.86, frontZ - 0.86);
-  clusterPanel.rotation.x = -0.32;
-  const clusterGlow = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.54, 0.13),
-    new THREE.MeshBasicMaterial({ color: '#38bdf8' }),
-  );
-  clusterGlow.position.set(0, 0, -0.042);
-  clusterGlow.rotation.y = Math.PI;
-  clusterPanel.add(clusterGlow);
-  cabGroup.add(clusterPanel);
+  clusterPanel.position.set(0, -0.005, -0.093);
+  clusterPanel.rotation.y = Math.PI;
+  clusterHood.add(clusterPanel);
+  cabGroup.add(clusterHood);
 
-  // Animated 3D Air Brake (Parking) Lever on left side console
+  // 1) Animated 3D Rem Tangan / Parking Brake Lever (P) on Left Side Console Pod
+  const abPlate = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.025, 0.22), amberAccentMat);
+  abPlate.position.set(1.04, 1.67, frontZ - 1.18);
+  cabGroup.add(abPlate);
   const airBrakeLever = new THREE.Group();
-  airBrakeLever.position.set(1.06, 1.78, frontZ - 1.02);
-  const abStem = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.024, 0.26, 8), chromeMat);
-  abStem.position.y = 0.13;
-  const abKnob = new THREE.Mesh(
-    new THREE.BoxGeometry(0.09, 0.055, 0.12),
-    new THREE.MeshStandardMaterial({ color: '#ef4444', roughness: 0.35 }),
-  );
-  abKnob.position.y = 0.27;
+  airBrakeLever.position.set(1.04, 1.68, frontZ - 1.18);
+  const abStem = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.27, 10), chromeMat);
+  abStem.position.y = 0.135;
+  const abKnob = new THREE.Mesh(new THREE.BoxGeometry(0.095, 0.058, 0.13), redAccentMat);
+  abKnob.position.y = 0.28;
   airBrakeLever.add(abStem, abKnob);
   cabGroup.add(airBrakeLever);
 
-  // Animated 3D Gear Shifter Lever on inner console
+  // 2) Animated 3D Tuas Rem Angin / Retarder (ON/OFF) on Right Side of Center Pod
+  const retBase = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.06, 0.05, 14), carbonMat);
+  retBase.position.set(0.24, 1.6, frontZ - 1.06);
+  cabGroup.add(retBase);
+  const retarderLever = new THREE.Group();
+  retarderLever.position.set(0.24, 1.62, frontZ - 1.06);
+  const retStem = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.018, 0.26, 8), brushedAluMat);
+  retStem.position.y = 0.13;
+  const retKnob = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.045, 0.1), blueAccentMat);
+  retKnob.position.y = 0.265;
+  const retLed = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.012, 0.02), new THREE.MeshBasicMaterial({ color: '#38bdf8' }));
+  retLed.position.set(0, 0.292, -0.025);
+  retarderLever.add(retStem, retKnob, retLed);
+  cabGroup.add(retarderLever);
+
+  // 3) Animated 3D 6-Speed H-Pattern Gear Shifter Lever with Rubber Boot
+  const boot = new THREE.Mesh(new THREE.ConeGeometry(0.085, 0.12, 12), rubberMat);
+  boot.position.set(0.11, 1.62, frontZ - 1.38);
+  cabGroup.add(boot);
   const gearLever = new THREE.Group();
-  gearLever.position.set(0.18, 1.72, frontZ - 1.12);
-  const glStem = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.34, 8), chromeMat);
-  glStem.position.y = 0.17;
-  const glKnob = new THREE.Mesh(new THREE.SphereGeometry(0.048, 12, 10), glossBlackMat);
-  glKnob.position.y = 0.35;
-  gearLever.add(glStem, glKnob);
+  gearLever.position.set(0.11, 1.59, frontZ - 1.38);
+  const glStem = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.02, 0.36, 10), chromeMat);
+  glStem.position.y = 0.18;
+  const glKnob = new THREE.Mesh(new THREE.SphereGeometry(0.052, 14, 12), leatherDarkMat);
+  glKnob.position.y = 0.37;
+  const glCap = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.012, 12), brushedAluMat);
+  glCap.position.y = 0.415;
+  gearLever.add(glStem, glKnob, glCap);
   cabGroup.add(gearLever);
 
-  // Floor Gas & Air-Brake Pedals inside cabin (visibly tilt when pressed!)
-  const brakePedalMesh = new THREE.Mesh(
-    new THREE.BoxGeometry(0.13, 0.03, 0.22),
-    new THREE.MeshStandardMaterial({ color: '#b91c1c', roughness: 0.55 }),
-  );
-  brakePedalMesh.position.set(0.7, 1.02, frontZ - 1.14);
-  brakePedalMesh.rotation.x = 0.48;
-  cabGroup.add(brakePedalMesh);
+  // Floor Pedals — ALL 3 REALISTIC PEDALS: KOPLING (Clutch), REM (Brake), GAS (Accelerator)
+  const makePedalAssembly = (
+    x: number,
+    z: number,
+    padW: number,
+    padH: number,
+    trimMat: THREE.Material,
+  ): THREE.Group => {
+    const pivot = new THREE.Group();
+    pivot.position.set(x, 1.0, z);
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.26, 0.028), brushedAluMat);
+    arm.position.set(0, 0.13, 0.06);
+    arm.rotation.x = -0.35;
+    const pad = new THREE.Mesh(new THREE.BoxGeometry(padW, 0.028, padH), rubberMat);
+    pad.position.set(0, 0.05, 0.0);
+    const accent = new THREE.Mesh(new THREE.BoxGeometry(padW * 0.85, 0.01, 0.028), trimMat);
+    accent.position.set(0, 0.068, -padH * 0.22);
+    pivot.add(arm, pad, accent);
+    cabGroup.add(pivot);
+    return pivot;
+  };
 
-  const gasPedalMesh = new THREE.Mesh(
-    new THREE.BoxGeometry(0.1, 0.03, 0.28),
-    new THREE.MeshStandardMaterial({ color: '#15803d', roughness: 0.55 }),
-  );
-  gasPedalMesh.position.set(0.48, 1.03, frontZ - 1.14);
+  const clutchPedalMesh = makePedalAssembly(0.84, frontZ - 1.18, 0.125, 0.19, blueAccentMat);
+  clutchPedalMesh.rotation.x = 0.46;
+
+  const brakePedalMesh = makePedalAssembly(0.64, frontZ - 1.16, 0.145, 0.21, redAccentMat);
+  brakePedalMesh.rotation.x = 0.48;
+
+  const gasPedalMesh = makePedalAssembly(0.45, frontZ - 1.14, 0.105, 0.29, greenAccentMat);
   gasPedalMesh.rotation.x = 0.52;
-  cabGroup.add(gasPedalMesh);
+
+  // Initial draw for crisp cockpit displays right on spawn
+  const updateCockpitDisplays = (st: CockpitDisplayState) => {
+    // 1. Digital Instrument Cluster (512x192)
+    if (clusterCtx) {
+      const c = clusterCtx;
+      c.fillStyle = '#070f1a';
+      c.fillRect(0, 0, 512, 192);
+      c.strokeStyle = '#1e3a5f';
+      c.lineWidth = 3;
+      c.strokeRect(4, 4, 504, 184);
+
+      // Speedometer arc (left)
+      c.beginPath();
+      c.arc(128, 118, 68, Math.PI * 0.8, Math.PI * 2.2);
+      c.strokeStyle = '#1e293b';
+      c.lineWidth = 10;
+      c.stroke();
+      const spdRatio = Math.min(1, st.speedKmh / 120);
+      c.beginPath();
+      c.arc(128, 118, 68, Math.PI * 0.8, Math.PI * (0.8 + spdRatio * 1.4));
+      c.strokeStyle = st.speedKmh > 85 ? '#ef4444' : '#38bdf8';
+      c.lineWidth = 10;
+      c.stroke();
+      c.fillStyle = '#f8fafc';
+      c.font = 'bold 42px monospace';
+      c.textAlign = 'center';
+      c.fillText(String(Math.round(st.speedKmh)), 128, 128);
+      c.fillStyle = '#94a3b8';
+      c.font = 'bold 13px sans-serif';
+      c.fillText('KM/J', 128, 150);
+
+      // RPM arc (right)
+      c.beginPath();
+      c.arc(384, 118, 68, Math.PI * 0.8, Math.PI * 2.2);
+      c.strokeStyle = '#1e293b';
+      c.lineWidth = 10;
+      c.stroke();
+      const rpmR = Math.max(0.05, Math.min(1, st.rpmRatio));
+      c.beginPath();
+      c.arc(384, 118, 68, Math.PI * 0.8, Math.PI * (0.8 + rpmR * 1.4));
+      c.strokeStyle = rpmR > 0.82 ? '#ef4444' : '#22c55e';
+      c.lineWidth = 10;
+      c.stroke();
+      c.fillStyle = '#e2e8f0';
+      c.font = 'bold 28px monospace';
+      c.fillText(`${(rpmR * 3).toFixed(1)}`, 384, 124);
+      c.fillStyle = '#94a3b8';
+      c.font = 'bold 12px sans-serif';
+      c.fillText('×1000 RPM', 384, 148);
+
+      // Center Gear + BBM + Air Pressure
+      c.fillStyle = '#f59e0b';
+      c.font = 'bold 44px monospace';
+      c.fillText(st.gearLabel, 256, 102);
+
+      // BBM bar
+      c.fillStyle = '#94a3b8';
+      c.font = 'bold 12px sans-serif';
+      c.fillText(`BBM ${Math.round(st.fuelPct)}%`, 256, 130);
+      c.fillStyle = '#1e293b';
+      c.fillRect(204, 136, 104, 12);
+      c.fillStyle = st.fuelPct < 18 ? '#ef4444' : st.fuelPct < 38 ? '#f59e0b' : '#22c55e';
+      c.fillRect(204, 136, 104 * Math.max(0, Math.min(1, st.fuelPct / 100)), 12);
+
+      c.fillStyle = '#38bdf8';
+      c.font = 'bold 12px monospace';
+      c.fillText(`ANGIN ${st.airBar.toFixed(1)} BAR`, 256, 168);
+
+      // Top telltale lamps
+      const leftOn = (st.blinker === 'left' || st.blinker === 'hazard') && Math.floor(st.timeSec * 3) % 2 === 0;
+      const rightOn = (st.blinker === 'right' || st.blinker === 'hazard') && Math.floor(st.timeSec * 3) % 2 === 0;
+      c.font = 'bold 20px sans-serif';
+      c.fillStyle = leftOn ? '#22c55e' : '#1e293b';
+      c.fillText('◀', 36, 32);
+      c.fillStyle = rightOn ? '#22c55e' : '#1e293b';
+      c.fillText('▶', 476, 32);
+      c.font = 'bold 12px sans-serif';
+      c.fillStyle = st.airBrake ? '#ef4444' : '#334155';
+      c.fillText('(P)', 210, 28);
+      c.fillStyle = st.retarderOn ? '#38bdf8' : '#334155';
+      c.fillText('RET', 256, 28);
+      c.fillStyle = st.headlights ? '#fde047' : '#334155';
+      c.fillText('LMP', 302, 28);
+      c.fillStyle = st.doorsOpen ? '#f97316' : '#334155';
+      c.fillText('PNT', 162, 28);
+
+      clusterTex.needsUpdate = true;
+    }
+
+    // 2. Angled Multimedia Tablet (512x320)
+    if (tabletCtx) {
+      const c = tabletCtx;
+      c.fillStyle = '#0c1522';
+      c.fillRect(0, 0, 512, 320);
+
+      // Status bar
+      c.fillStyle = '#142235';
+      c.fillRect(0, 0, 512, 36);
+      c.fillStyle = '#f8fafc';
+      c.font = 'bold 16px monospace';
+      c.textAlign = 'left';
+      c.fillText(`${st.clockStr} WIB`, 16, 24);
+      c.textAlign = 'right';
+      c.fillStyle = '#38bdf8';
+      c.font = 'bold 13px sans-serif';
+      c.fillText(`GPS AKTIF · AC ${st.acLevel > 0 ? '21°C' : 'OFF'}`, 496, 24);
+
+      // Left Card: Mini Navigation Route Map
+      c.fillStyle = '#111d2d';
+      c.fillRect(14, 48, 250, 210);
+      c.strokeStyle = '#0284c7';
+      c.lineWidth = 2;
+      c.strokeRect(14, 48, 250, 210);
+      // Stylized road line & bus marker
+      c.strokeStyle = '#1e293b';
+      c.lineWidth = 14;
+      c.beginPath();
+      c.moveTo(48, 240);
+      c.quadraticCurveTo(130, 155, 195, 78);
+      c.stroke();
+      c.strokeStyle = '#38bdf8';
+      c.lineWidth = 5;
+      c.beginPath();
+      c.moveTo(48, 240);
+      c.quadraticCurveTo(130, 155, 195, 78);
+      c.stroke();
+      c.fillStyle = '#f59e0b';
+      c.beginPath();
+      c.arc(110, 174, 9, 0, Math.PI * 2);
+      c.fill();
+      c.fillStyle = '#e2e8f0';
+      c.textAlign = 'left';
+      c.font = 'bold 14px sans-serif';
+      c.fillText(st.poiName.slice(0, 22), 24, 72);
+      c.fillStyle = '#38bdf8';
+      c.font = 'bold 13px monospace';
+      c.fillText(`${Math.round(st.poiDistM)} m · ${st.streetName.slice(0, 18)}`, 24, 244);
+
+      // Right Top Card: Music / Radio / YouTube Equalizer
+      c.fillStyle = '#17192b';
+      c.fillRect(278, 48, 220, 114);
+      c.strokeStyle = st.musicOn ? '#a78bfa' : '#334155';
+      c.lineWidth = 2;
+      c.strokeRect(278, 48, 220, 114);
+      c.fillStyle = '#c4b5fd';
+      c.font = 'bold 12px sans-serif';
+      c.fillText(st.musicOn ? '♫ SEDANG DIPUTAR' : '♫ MUSIK NONAKTIF', 292, 72);
+      c.fillStyle = '#ffffff';
+      c.font = 'bold 16px sans-serif';
+      c.fillText(st.musicLabel.slice(0, 18), 292, 98);
+      // Equalizer bars
+      for (let i = 0; i < 12; i++) {
+        const bh = st.musicOn ? 10 + Math.abs(Math.sin(st.timeSec * 6.5 + i * 0.8)) * 30 : 6;
+        c.fillStyle = st.musicOn ? '#a78bfa' : '#334155';
+        c.fillRect(292 + i * 15, 148 - bh, 10, bh);
+      }
+
+      // Right Bottom Card: Cabin TV & Status
+      c.fillStyle = '#0f242c';
+      c.fillRect(278, 174, 220, 84);
+      c.strokeStyle = st.tvOn ? '#22d3ee' : '#334155';
+      c.lineWidth = 2;
+      c.strokeRect(278, 174, 220, 84);
+      c.fillStyle = st.tvOn ? '#67e8f9' : '#64748b';
+      c.font = 'bold 14px sans-serif';
+      c.fillText(st.tvOn ? '📺 TV KABIN ON' : '📺 TV KABIN OFF', 292, 204);
+      c.fillStyle = '#e2e8f0';
+      c.font = 'bold 12px monospace';
+      c.fillText(`REM ANGIN: ${st.retarderOn ? 'ON' : 'OFF'}`, 292, 232);
+
+      // Bottom Dock Bar
+      c.fillStyle = '#111b2a';
+      c.fillRect(0, 272, 512, 48);
+      const dockItems = ['NAV', 'MUSIK', 'YT', 'TV', 'AC', 'MENU'];
+      dockItems.forEach((lbl, idx) => {
+        c.fillStyle = idx === 0 ? '#0284c7' : idx === 2 ? '#dc2626' : '#1e293b';
+        c.fillRect(16 + idx * 82, 280, 68, 30);
+        c.fillStyle = '#ffffff';
+        c.font = 'bold 12px sans-serif';
+        c.textAlign = 'center';
+        c.fillText(lbl, 50 + idx * 82, 300);
+      });
+
+      tabletTex.needsUpdate = true;
+    }
+
+    // 3. Overhead Cabin TV Screen
+    if (tvCtx) {
+      const c = tvCtx;
+      if (!st.tvOn) {
+        c.fillStyle = '#090e17';
+        c.fillRect(0, 0, 384, 216);
+        c.fillStyle = '#1e293b';
+        c.font = 'bold 16px sans-serif';
+        c.textAlign = 'center';
+        c.fillText('TV KABIN OFF', 192, 114);
+      } else {
+        const grad = c.createLinearGradient(0, 0, 384, 216);
+        grad.addColorStop(0, '#0f3f60');
+        grad.addColorStop(1, '#1d7564');
+        c.fillStyle = grad;
+        c.fillRect(0, 0, 384, 216);
+        c.fillStyle = '#facc15';
+        c.font = 'bold 26px sans-serif';
+        c.textAlign = 'center';
+        c.fillText('RIAU ENTERTAINMENT', 192, 92);
+        c.fillStyle = '#ffffff';
+        c.font = 'bold 16px sans-serif';
+        c.fillText(st.musicLabel, 192, 128);
+        c.fillStyle = '#0f172a';
+        c.fillRect(0, 178, 384, 38);
+        c.fillStyle = '#38bdf8';
+        c.font = 'bold 14px monospace';
+        const tickerX = 384 - ((st.timeSec * 65) % 620);
+        c.textAlign = 'left';
+        c.fillText(`Tujuan: ${st.poiName} · Selamat Jalan!`, tickerX, 202);
+      }
+      tvTex.needsUpdate = true;
+    }
+  };
+  updateCockpitDisplays({
+    speedKmh: 0,
+    rpmRatio: 0.14,
+    gearLabel: 'N',
+    fuelPct: 100,
+    airBar: 8.6,
+    blinker: 'off',
+    headlights: false,
+    airBrake: false,
+    retarderOn: false,
+    doorsOpen: false,
+    clockStr: '08:00',
+    poiName: 'Kantor Pool',
+    poiDistM: 0,
+    streetName: 'Jl. Jend. Sudirman',
+    musicOn: true,
+    musicLabel: 'Zapin Melayu',
+    tvOn: false,
+    acLevel: mods.acLevel,
+    timeSec: 0,
+  });
 
   // Cabin ceiling dome light (real PointLight toggled by user!)
   const cabinLight = new THREE.PointLight('#ffe8b6', 0, 12, 1.6);
@@ -958,7 +1538,9 @@ export function buildBusModel(
     spotTarget,
     cabinLight,
     airBrakeLever,
+    retarderLever,
     gearLever,
+    clutchPedalMesh,
     gasPedalMesh,
     brakePedalMesh,
     ledSignTex,
@@ -988,8 +1570,12 @@ export function buildBusModel(
     setDestination(lineCode: string, text: string) {
       updateLedSignCanvas(ledSignTex, lineCode, text);
     },
+    updateCockpitDisplays,
     dispose() {
       ledSignTex.dispose();
+      clusterTex.dispose();
+      tabletTex.dispose();
+      tvTex.dispose();
       itashaTex?.dispose();
     },
   };

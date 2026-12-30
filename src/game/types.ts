@@ -9,7 +9,7 @@ export type TimePreset = 'auto' | 'morning' | 'noon' | 'sunset' | 'night';
 export type WeatherType = 'clear' | 'overcast' | 'fog' | 'rain' | 'storm';
 export type TrafficDensityMode = 'sepi' | 'normal' | 'padat';
 export type GameMode = 'title' | 'playing' | 'garage' | 'paused';
-export type CameraView = 0 | 1 | 2 | 3; // 0 chase, 1 cockpit, 2 door, 3 orbit
+export type CameraView = 0 | 1 | 2 | 3 | 4; // 0 chase, 1 cockpit, 2 door, 3 orbit, 4 full cabin interior
 export type BlinkerState = 'off' | 'left' | 'right' | 'hazard';
 export type LightMode = 'off' | 'parking' | 'low' | 'high';
 export type WiperMode = 'off' | 'int' | 'low' | 'high';
@@ -697,7 +697,7 @@ export const MOD_PRICES = {
   hornTelolet: 210000,
 };
 
-export const CAMERA_LABELS = ['Kamera Kejar', 'Kokpit', 'Kamera Pintu', 'Keliling'];
+export const CAMERA_LABELS = ['Kamera Kejar', 'Kokpit', 'Kamera Pintu', 'Keliling', 'Kabin Penuh'];
 
 export const ACHIEVEMENT_LIST: Omit<Achievement, 'unlocked'>[] = [
   { id: 'first_stop', title: 'Halte Pertama', description: 'Layani penumpang pertama kali di wilayah Riau.' },
